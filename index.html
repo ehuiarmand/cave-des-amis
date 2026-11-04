@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=IBM+Plex+Sans:wght@300;400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="./styles.css?v=53">
+  <link rel="stylesheet" href="./styles.css?v=54">
   <link rel="stylesheet" href="./styles-cave-manager.css?v=2">
   <link rel="stylesheet" href="./cave-casier.css">
   <link rel="stylesheet" href="./cave-components.css">
@@ -36,8 +36,8 @@
         <p class="mm-auth-subtitle">Connexion</p>
       </div>
 
-      <!-- method=post + sans name= : empêche username/password dans la barre d'adresse si le JS n'intercepte pas le submit -->
-      <form id="login-form" class="auth-form mm-login-card" method="post" action="#" autocomplete="on">
+      <!-- method=post + sans name= + onsubmit: pas de fuite URL, pas de POST natif vers / (404 serveur) -->
+      <form id="login-form" class="auth-form mm-login-card" method="post" action="/" autocomplete="on" onsubmit="event.preventDefault();">
         <label for="login-username">Nom d'utilisateur</label>
         <input id="login-username" type="text" placeholder="Nom d'utilisateur" autocomplete="username" required>
 
@@ -1511,7 +1511,7 @@
           </div>
           <p class="muted" style="margin-bottom:14px">Sommaire à jour (inventaire, correction facture, avoirs, clôture PDJ, renouvellement mot de passe…). Pour un <strong>PDF</strong> : bouton ci-dessous puis <strong>Ctrl+P</strong> (ou Partager → Imprimer sur mobile).</p>
           <ol style="margin:0 0 18px;padding-left:1.35rem;line-height:1.75">
-            <li><a href="./guide.html#connexion" target="_blank" rel="noopener noreferrer">Première connexion &amp; mot de passe mensuel</a></li>
+            <li><a href="./guide.html#connexion" target="_blank" rel="noopener noreferrer">Première connexion &amp; mot de passe (90 jours)</a></li>
             <li><a href="./guide.html#navigation" target="_blank" rel="noopener noreferrer">Navigation générale</a></li>
             <li><a href="./guide.html#tableau-de-bord" target="_blank" rel="noopener noreferrer">Tableau de bord</a></li>
             <li><a href="./guide.html#point-du-jour" target="_blank" rel="noopener noreferrer">Point du jour</a></li>
@@ -1599,7 +1599,7 @@
               <span class="section-meta">Période Du / Au</span>
             </div>
             <p class="muted" style="font-size:0.86rem;margin:0 0 12px;line-height:1.45">
-              La rotation utilise la plage <strong>Du / Au</strong> en haut de la page (bouton <strong>Ce mois</strong> pour tout le mois). Exemple : 2 jours travaillés, 2 jours de repos en alternance. Cochez l&apos;ordre de rotation.
+              La rotation utilise la plage <strong>Du / Au</strong> en haut de la page (bouton <strong>Ce mois</strong> pour tout le mois). Pour chaque personne, choisissez <strong>Permanent</strong> (présente tous les jours) ou <strong>En rotation</strong> (jours travaillés puis repos).
             </p>
             <p id="ws-rotation-period-hint" class="planning-summary muted" style="margin:0 0 10px;font-size:0.88rem"></p>
             <div id="ws-rotation-staff-list" class="planning-rotation-staff" role="group" aria-label="Ordre de rotation"></div>
@@ -1789,6 +1789,71 @@
             </div>
           </article>
 
+          <article class="card" id="email-cloture-params-card">
+            <div class="section-head">
+              <h3>E-mail — point des ventes</h3>
+              <span class="section-meta">Configurable par maquis</span>
+            </div>
+            <div class="form-grid">
+              <div class="form-group" style="grid-column:1/-1">
+                <label class="checkbox-label" style="display:flex;align-items:flex-start;gap:10px;cursor:pointer">
+                  <input id="p-email-daily-enabled" type="checkbox" style="margin-top:3px;width:auto">
+                  <span>Activer l’envoi du point des ventes par e-mail</span>
+                </label>
+                <p class="muted" style="font-size:0.82rem;margin:6px 0 0 28px">
+                  CA, paiements, commandes en attente, crédits clients. Requiert SMTP côté serveur
+                  (<code>SMTP_HOST</code>, <code>SMTP_FROM</code>…).
+                </p>
+              </div>
+              <div class="form-group hidden" id="p-email-daily-wrap" style="grid-column:1/-1">
+                <label for="p-email-daily-addresses">Adresses e-mail destinataires</label>
+                <input id="p-email-daily-addresses" type="text" placeholder="gerant@exemple.com, autre@exemple.com" autocomplete="email">
+                <p class="muted" style="font-size:0.82rem;margin:6px 0 0">Plusieurs adresses possibles, séparées par des virgules.</p>
+
+                <label style="display:block;margin-top:14px;font-weight:600">Quand envoyer la synthèse ?</label>
+                <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
+                  <label class="checkbox-label" style="display:flex;align-items:flex-start;gap:10px;cursor:pointer">
+                    <input type="radio" name="p-email-daily-mode" id="p-email-mode-cloture" value="cloture" style="margin-top:3px;width:auto" checked>
+                    <span><strong>À la clôture</strong> — dès que la journée comptable est clôturée</span>
+                  </label>
+                  <label class="checkbox-label" style="display:flex;align-items:flex-start;gap:10px;cursor:pointer">
+                    <input type="radio" name="p-email-daily-mode" id="p-email-mode-heure" value="heure" style="margin-top:3px;width:auto">
+                    <span><strong>À une heure précise</strong> — tous les jours à l’heure choisie (journée de la veille)</span>
+                  </label>
+                  <label class="checkbox-label" style="display:flex;align-items:flex-start;gap:10px;cursor:pointer">
+                    <input type="radio" name="p-email-daily-mode" id="p-email-mode-plage" value="plage" style="margin-top:3px;width:auto">
+                    <span><strong>Dans une plage horaire</strong> — une fois par jour dès que l’heure entre dans la plage</span>
+                  </label>
+                </div>
+
+                <div id="p-email-mode-heure-wrap" class="hidden" style="margin-top:12px;display:flex;flex-wrap:wrap;gap:12px;align-items:end">
+                  <div class="form-group" style="margin:0;min-width:140px">
+                    <label for="p-email-daily-time">Heure d’envoi</label>
+                    <input id="p-email-daily-time" type="time" value="10:00">
+                  </div>
+                </div>
+                <div id="p-email-mode-plage-wrap" class="hidden" style="margin-top:12px;display:flex;flex-wrap:wrap;gap:12px;align-items:end">
+                  <div class="form-group" style="margin:0;min-width:140px">
+                    <label for="p-email-daily-time-start">Début</label>
+                    <input id="p-email-daily-time-start" type="time" value="09:00">
+                  </div>
+                  <div class="form-group" style="margin:0;min-width:140px">
+                    <label for="p-email-daily-time-end">Fin</label>
+                    <input id="p-email-daily-time-end" type="time" value="11:00">
+                  </div>
+                </div>
+
+                <div style="margin-top:14px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                  <button type="button" id="email-test-btn" class="btn btn-outline" style="font-size:0.85rem;padding:6px 16px">Envoyer un e-mail test</button>
+                  <span id="email-test-feedback" class="muted" style="font-size:0.82rem"></span>
+                </div>
+              </div>
+            </div>
+            <div class="button-stack" style="margin-top:14px">
+              <button id="save-email-params-btn" class="btn btn-primary" type="button">Enregistrer</button>
+            </div>
+          </article>
+
           <article class="card any-admin">
             <div class="section-head">
               <h3>Objectifs &amp; facturation</h3>
@@ -1853,27 +1918,6 @@
                 <div style="margin-top:12px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
                   <button type="button" id="wa-test-btn" class="btn btn-outline" style="font-size:0.85rem;padding:6px 16px">Envoyer un message test</button>
                   <span id="wa-test-feedback" class="muted" style="font-size:0.82rem"></span>
-                </div>
-              </div>
-              <div class="form-group" style="grid-column:1/-1">
-                <label class="checkbox-label" style="display:flex;align-items:flex-start;gap:10px;cursor:pointer">
-                  <input id="p-email-daily-enabled" type="checkbox" style="margin-top:3px;width:auto">
-                  <span>Point des ventes par e-mail chaque jour</span>
-                </label>
-                <p class="muted" style="font-size:0.82rem;margin:6px 0 0 28px">
-                  Envoie automatiquement le résumé des ventes de la veille (CA, paiements, top articles, clôture si disponible).
-                  Requiert la configuration SMTP côté serveur (<code>SMTP_HOST</code>, <code>SMTP_FROM</code>…).
-                </p>
-              </div>
-              <div class="form-group hidden" id="p-email-daily-wrap" style="grid-column:1/-1">
-                <label for="p-email-daily-addresses">Adresses e-mail destinataires</label>
-                <input id="p-email-daily-addresses" type="text" placeholder="gerant@exemple.com, autre@exemple.com" autocomplete="email">
-                <p class="muted" style="font-size:0.82rem;margin-top:6px">Plusieurs adresses possibles, séparées par des virgules. Chaque maquis a ses propres destinataires.</p>
-                <label for="p-email-daily-time" style="display:block;margin-top:12px">Heure d'envoi</label>
-                <input id="p-email-daily-time" type="time" value="10:00" style="max-width:160px">
-                <div style="margin-top:12px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-                  <button type="button" id="email-test-btn" class="btn btn-outline" style="font-size:0.85rem;padding:6px 16px">Envoyer un e-mail test</button>
-                  <span id="email-test-feedback" class="muted" style="font-size:0.82rem"></span>
                 </div>
               </div>
               <div class="form-group" style="grid-column:1/-1">
@@ -2138,6 +2182,18 @@
         </div>
 
         <div data-params-panel="admin" class="params-panel hidden">
+
+          <article class="card any-admin" id="license-status-card">
+            <div class="section-head">
+              <h3>Licence logicielle</h3>
+              <span class="section-meta">Éditeur → Intégrateur → Client</span>
+            </div>
+            <p class="muted" style="font-size:0.86rem;margin:0 0 12px;line-height:1.45">
+              Licence liée à votre compte (créée depuis le portail). Expiration, client et plafond de maquis s’affichent ici.
+            </p>
+            <div id="license-status-body" class="muted" style="font-size:0.92rem;line-height:1.5">Chargement…</div>
+          </article>
+
           <article class="card any-admin">
             <div class="section-head">
               <h3>Historique gérant &amp; serveuses</h3>

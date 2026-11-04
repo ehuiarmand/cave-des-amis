@@ -28,6 +28,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlparse, urlencode
 from urllib.request import Request, urlopen
 
+import license as mm_license
 import wave_pay
 
 try:
@@ -345,8 +346,12 @@ def session_missing_required_2fa(session: dict[str, Any], auth_users: list[dict[
     return not (bool(u.get("twoFactorEnabled")) and bool(u.get("twoFactorSecret")))
 
 
+# Durée max d'un mot de passe avant renouvellement obligatoire (jours).
+PASSWORD_MAX_AGE_DAYS = 90
+
+
 def monthly_password_change_required() -> bool:
-    """Indique si la politique de renouvellement mensuel du mot de passe est active."""
+    """Indique si la politique de renouvellement du mot de passe est active (nom d'env historique)."""
     return _env_first("MAQUIS_MANAGER_REQUIRE_MONTHLY_PASSWORD", default="1").lower() not in (
         "0",
         "false",
@@ -356,25 +361,58 @@ def monthly_password_change_required() -> bool:
 
 
 def current_password_month_ym() -> str:
-    """Retourne le mois courant (UTC) au format yyyy-mm, référence du cycle de renouvellement."""
+    """Retourne le mois courant (UTC) au format yyyy-mm (compat API client)."""
     return datetime.now(timezone.utc).strftime("%Y-%m")
 
 
+def _parse_password_changed_at(raw: str) -> datetime | None:
+    """Parse passwordChangedAt (yyyy-mm-dd ou yyyy-mm) en datetime UTC minuit."""
+    value = str(raw or "").strip()
+    if len(value) >= 10:
+        try:
+            return datetime.strptime(value[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    if len(value) >= 7:
+        try:
+            return datetime.strptime(value[:7] + "-01", "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    return None
+
+
+# Date sentinelle : force un changement de MDP à la prochaine connexion (reset admin / bootstrap).
+PASSWORD_FORCE_CHANGE_AT = "1970-01-01"
+
+
 def password_change_required_for_user(user: dict[str, Any] | None) -> bool:
-    """Renouvellement exigé seulement si le dernier changement date d'un mois antérieur (ex. le 1er juin si changé en mai)."""
+    """Renouvellement exigé si flag forcé, date sentinelle, ou âge >= PASSWORD_MAX_AGE_DAYS."""
     if not user or not monthly_password_change_required():
         return False
-    changed = str(user.get("passwordChangedAt") or "").strip()
-    if len(changed) < 7:
-        return False
-    return changed[:7] < current_password_month_ym()
+    if bool(user.get("mustChangePassword")):
+        return True
+    raw = str(user.get("passwordChangedAt") or "").strip()
+    if not raw:
+        return False  # grandfather posera la date au prochain login
+    if raw[:10] == PASSWORD_FORCE_CHANGE_AT:
+        return True
+    changed_at = _parse_password_changed_at(raw)
+    if changed_at is None:
+        return True  # valeur illisible = fail-closed (exiger un renouvellement)
+    age_days = (datetime.now(timezone.utc) - changed_at).days
+    return age_days >= PASSWORD_MAX_AGE_DAYS
 
 
 def grandfather_password_month_if_needed(user: dict[str, Any] | None) -> bool:
-    """Compte sans date : valide pour le mois en cours sans bloquer (ex. fin de mois avant le 1er)."""
+    """Compte sans date : horodate aujourd'hui pour démarrer le cycle de 90 jours sans bloquer."""
     if not user or not monthly_password_change_required():
         return False
-    if str(user.get("passwordChangedAt") or "").strip():
+    if bool(user.get("mustChangePassword")):
+        return False
+    raw = str(user.get("passwordChangedAt") or "").strip()
+    if raw:
+        if raw[:10] == PASSWORD_FORCE_CHANGE_AT:
+            return False
         return False
     user["passwordChangedAt"] = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     return True
@@ -393,11 +431,12 @@ def password_policy_fields(user: dict[str, Any] | None) -> dict[str, Any]:
     return {
         "mustChangePassword": password_change_required_for_user(user),
         "passwordMonth": current_password_month_ym(),
+        "passwordMaxAgeDays": PASSWORD_MAX_AGE_DAYS,
     }
 
 
 def session_password_change_required(session: dict[str, Any], auth_users: list[dict[str, Any]]) -> bool:
-    """Vrai si l'utilisateur de la session doit changer son mot de passe mensuel."""
+    """Vrai si l'utilisateur de la session doit changer son mot de passe (cycle 90 jours)."""
     u = next((x for x in auth_users if x.get("username") == session.get("username")), None)
     return password_change_required_for_user(u)
 
@@ -1564,7 +1603,7 @@ def _trigger_stockcheck_wa_notifications(
             if role == "serveuse":
                 msg_event = "fin_service"
                 submitted_by = str(check.get("closedBy") or "")
-            elif role in ("manager", "admin", "superadmin"):
+            elif role in ("manager", "admin", "superadmin", "gerant"):
                 msg_event = "cloture_journee"
             else:
                 print(f"[WA TRIGGER] check {cid} NOUVEAU mais role='{role}' non reconnu → pas de notif", flush=True)
@@ -1591,9 +1630,12 @@ def _trigger_stockcheck_wa_notifications(
                         threading.Thread(target=_whatsapp_send, args=(p, msg), daemon=True).start()
                     except Exception:
                         pass
-        # Rapport PDF de clôture
+        # Rapport PDF WhatsApp + synthèse e-mail à la clôture
         if msg_event == "cloture_journee":
             _send_cloture_report_wa_async(site, check, _auth, _ventes, _stock)
+            report_date = str(check.get("date") or "")[:10]
+            if report_date:
+                _send_point_ventes_email_on_cloture(site, report_date)
 
 
 def _trigger_stock_alert_wa_notifications(
@@ -1842,6 +1884,34 @@ def migrate_state(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 VALID_USER_ROLES = ("superadmin", "admin", "manager", "serveuse")
+# Champs licence SaaS (portail) — propriété serveur, jamais acceptés du client
+LICENSE_USER_FIELDS = (
+    "licenseId",
+    "licenseDeploymentId",
+    "licenseExpires",
+    "licenseSitesMax",
+    "licenseCustomer",
+    "licenseToken",
+    "licenseBootstrap",
+)
+
+
+def _user_planning_permanent(incoming: dict[str, Any] | None, existing: dict[str, Any] | None = None) -> bool:
+    """Choix planning : permanent (tous les jours) ou en rotation. Absent = valeur déjà en base."""
+    if isinstance(incoming, dict) and "planningPermanent" in incoming:
+        return bool(incoming.get("planningPermanent"))
+    if isinstance(existing, dict):
+        return bool(existing.get("planningPermanent"))
+    return False
+
+
+def _preserve_user_license_fields(existing: dict[str, Any], entry: dict[str, Any]) -> dict[str, Any]:
+    """Recopie les champs licence depuis le compte existant (ignore le payload client)."""
+    out = dict(entry)
+    for key in LICENSE_USER_FIELDS:
+        if key in existing and existing.get(key) is not None:
+            out[key] = existing.get(key)
+    return out
 
 # Listes filtrees par maquis (siteId). Les lignes sans siteId ne sont pas supprimees lors d'une purge (donnees ambiguës anciennes migrations).
 _SITE_SCOPED_ROW_KEYS: tuple[str, ...] = (
@@ -1945,6 +2015,26 @@ def validate_work_shift_row(
         raise ValueError("Heures invalides (HH:MM).")
 
 
+def _work_shift_username_is_staff(row: dict[str, Any], auth_users: list[dict[str, Any]]) -> bool:
+    """Vrai si le créneau vise une serveuse ou une gérante encore affectée à ce maquis."""
+    if not isinstance(row, dict):
+        return False
+    username = str(row.get("username") or "").strip().lower()
+    site_id = str(row.get("siteId") or "").strip()
+    if not username or not site_id:
+        return False
+    for user in auth_users or []:
+        if not isinstance(user, dict):
+            continue
+        if str(user.get("username") or "").strip().lower() != username:
+            continue
+        role = str(user.get("role") or "").strip().lower()
+        if role not in ("serveuse", "manager"):
+            return False
+        return site_id in {str(x) for x in (user.get("allowedSiteIds") or [])}
+    return False
+
+
 def merge_work_shifts_scoped(
     current: list[Any],
     incoming: list[Any],
@@ -1979,7 +2069,9 @@ def merge_work_shifts_scoped(
                     raise ValueError("Maquis non autorise pour ce creneau.")
                 if not str(row.get("username", "")).strip():
                     raise ValueError("Utilisateur obligatoire pour le creneau.")
-    return merge_work_shifts_rows(current, incoming, allowed, site_ids, snapshot=snapshot)
+    merged = merge_work_shifts_rows(current, incoming, allowed, site_ids, snapshot=snapshot)
+    # Une personne retirée des accès ne doit pas rester dans le planning.
+    return [row for row in merged if not _in_scope(row) or _work_shift_username_is_staff(row, auth_users)]
 
 
 def merge_work_shifts_rows(
@@ -2364,22 +2456,12 @@ def merge_ventes_scoped(
     allowed: set[str],
     site_ids: list[str],
 ) -> list[dict[str, Any]]:
-    """Remplace les ventes du perimetre autorise : absentes du payload = retirees
-    (suppression de facture en correction). Le client envoie toujours son etat
-    complet de ventes pour son perimetre, donc un remplacement total (et non un
-    upsert delta-safe) est sur et necessaire pour que les suppressions persistent."""
-    current_list = [r for r in (current or []) if isinstance(r, dict) and r.get("id") is not None]
-    incoming_list = [r for r in (incoming or []) if isinstance(r, dict) and r.get("id") is not None]
+    """Fusionne les ventes par id. Une facture absente du payload reste en base.
 
-    def in_allowed_scope(row: dict[str, Any]) -> bool:
-        """Vrai si le site effectif de la ligne fait partie des maquis autorisés."""
-        es = row_effective_site_id(row, site_ids, allowed)
-        return es is not None and es in allowed
-
-    incoming_for_scope = [r for r in incoming_list if in_allowed_scope(r)]
-    kept = [r for r in current_list if not in_allowed_scope(r)]
-    kept.extend(incoming_for_scope)
-    return kept
+    Un téléphone ancien, qui envoie sa liste sans les ventes des autres, ne peut
+    plus les effacer. La suppression passe par un tombstone ``_deleted``.
+    """
+    return merge_scoped_rows(current, incoming, allowed, site_ids)
 
 
 def merge_commandes_scoped(
@@ -2488,6 +2570,295 @@ def merge_scoped_rows(
         kept.append(r)
     kept.extend(upsert_for_scope)
     return kept
+
+
+STOCK_QTY_FIELDS = ("init", "entrees", "sorties", "frigo", "reserve")
+
+
+def _stock_qty(row: dict[str, Any], key: str) -> int:
+    """Quantité entière >= 0 d'un champ de stock."""
+    try:
+        return max(0, int(round(float(row.get(key) or 0))))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _stock_physical(row: dict[str, Any] | None) -> int:
+    """Bouteilles au frigo et en réserve."""
+    if not row:
+        return 0
+    return _stock_qty(row, "frigo") + _stock_qty(row, "reserve")
+
+
+def _qty_change_is_balanced(prev: dict[str, Any], merged: dict[str, Any]) -> bool:
+    """Une vente, un achat ou un écart compté conservent le stock. Un chiffre isolé, non."""
+    d_phys = _stock_physical(merged) - _stock_physical(prev)
+    d_sorties = _stock_qty(merged, "sorties") - _stock_qty(prev, "sorties")
+    d_entrees = _stock_qty(merged, "entrees") - _stock_qty(prev, "entrees")
+    d_init = _stock_qty(merged, "init") - _stock_qty(prev, "init")
+    imbalance = d_phys + d_sorties - d_entrees - d_init
+    if imbalance == 0:
+        return True
+    # Vente plus grosse que le stock restant : le physique est bloqué à zéro.
+    prev_phys = _stock_physical(prev)
+    return (
+        _stock_physical(merged) == 0
+        and d_entrees == 0
+        and d_init == 0
+        and d_sorties > prev_phys
+        and imbalance == d_sorties - prev_phys
+    )
+
+
+def _restore_stock_qty(prev: dict[str, Any], merged: dict[str, Any]) -> dict[str, Any]:
+    """Garde les quantités serveur et le reste de la ligne fusionnée."""
+    restored = dict(merged)
+    for key in STOCK_QTY_FIELDS:
+        restored[key] = prev.get(key, 0)
+    return restored
+
+
+def _merge_stock_row(existing: dict[str, Any] | None, incoming: dict[str, Any]) -> dict[str, Any]:
+    """Fusionne une ligne stock.
+
+    Les quantités déjà en base ne viennent pas du téléphone.
+    Seuls une nouvelle vente, un achat ou une perte les font bouger, côté serveur.
+    `_stockQtyAbsolute` force les quantités du client (purge, import, saisie catalogue).
+    """
+    cleaned = {
+        k: v
+        for k, v in incoming.items()
+        if k not in ("_stockBase", "_stockQtyAbsolute", "_deleted")
+    }
+    if existing is None or incoming.get("_stockQtyAbsolute"):
+        return cleaned
+    merged = dict(existing)
+    merged.pop("_stockBase", None)
+    merged.pop("_stockQtyAbsolute", None)
+    for key, value in cleaned.items():
+        if key not in STOCK_QTY_FIELDS:
+            merged[key] = value
+    # Les quantités viennent des ventes et des achats, pas du chiffre envoyé
+    # par le téléphone (rechargé ou non). On accepte seulement un déplacement
+    # frigo ↔ réserve qui ne change pas le total.
+    if "frigo" in cleaned and "reserve" in cleaned:
+        client_phys = _stock_qty(cleaned, "frigo") + _stock_qty(cleaned, "reserve")
+        server_phys = _stock_physical(existing)
+        if client_phys == server_phys:
+            merged["frigo"] = _stock_qty(cleaned, "frigo")
+            merged["reserve"] = _stock_qty(cleaned, "reserve")
+    return merged
+
+
+def session_may_set_stock_qty_absolute(session: dict[str, Any] | None) -> bool:
+    """Seuls gérant / admin / superadmin peuvent forcer des quantités stock absolues."""
+    role = str((session or {}).get("role", "")).strip().lower()
+    return role in ("manager", "admin", "superadmin")
+
+
+def merge_stock_rows(
+    current: list[dict[str, Any]],
+    incoming: list[Any],
+    allowed: set[str],
+    site_ids: list[str],
+    *,
+    allow_absolute: bool = False,
+) -> list[dict[str, Any]]:
+    """Comme merge_scoped_rows, mais les quantités stock sont fusionnées par delta."""
+    current_list = [r for r in (current or []) if isinstance(r, dict) and r.get("id") is not None]
+    incoming_list = [r for r in (incoming or []) if isinstance(r, dict) and r.get("id") is not None]
+
+    def row_id_norm(row: dict[str, Any]) -> str:
+        return str(row.get("id"))
+
+    def in_allowed_scope(row: dict[str, Any]) -> bool:
+        es = row_effective_site_id(row, site_ids, allowed)
+        return es is not None and es in allowed
+
+    incoming_for_scope = [r for r in incoming_list if in_allowed_scope(r)]
+    deleted_ids = {row_id_norm(r) for r in incoming_for_scope if r.get("_deleted")}
+    upsert_for_scope = [r for r in incoming_for_scope if not r.get("_deleted")]
+    incoming_ids = {row_id_norm(r) for r in upsert_for_scope} | deleted_ids
+    existing_by_id = {row_id_norm(r): r for r in current_list}
+    incoming_by_id = {row_id_norm(r): r for r in upsert_for_scope}
+    kept: list[dict[str, Any]] = []
+    for r in current_list:
+        if not in_allowed_scope(r):
+            kept.append(r)
+            continue
+        if row_id_norm(r) in incoming_ids:
+            continue
+        kept.append(r)
+    merged_rows: list[dict[str, Any]] = []
+    for row in upsert_for_scope:
+        prev = existing_by_id.get(row_id_norm(row))
+        row_eff = row
+        if not allow_absolute and row.get("_stockQtyAbsolute"):
+            row_eff = {k: v for k, v in row.items() if k != "_stockQtyAbsolute"}
+        merged = _merge_stock_row(prev, row_eff)
+        if (
+            prev is not None
+            and not row_eff.get("_stockQtyAbsolute")
+            and not _qty_change_is_balanced(prev, merged)
+        ):
+            merged = _restore_stock_qty(prev, merged)
+        merged_rows.append(merged)
+    # Une clôture ou un écran périmé ne doit pas remettre plusieurs stocks à zéro d'un coup.
+    wiped = []
+    for row in merged_rows:
+        rid = row_id_norm(row)
+        prev = existing_by_id.get(rid)
+        incoming_row = incoming_by_id.get(rid) or {}
+        abs_ok = allow_absolute and bool(incoming_row.get("_stockQtyAbsolute"))
+        if abs_ok or prev is None:
+            continue
+        before = _stock_qty(prev, "frigo") + _stock_qty(prev, "reserve")
+        after = _stock_qty(row, "frigo") + _stock_qty(row, "reserve")
+        if before >= 5 and after == 0:
+            wiped.append(rid)
+    if len(wiped) >= 3:
+        wiped_ids = set(wiped)
+        restored: list[dict[str, Any]] = []
+        for row in merged_rows:
+            rid = row_id_norm(row)
+            prev = existing_by_id.get(rid)
+            if rid not in wiped_ids or prev is None:
+                restored.append(row)
+                continue
+            kept_qty = dict(row)
+            for key in STOCK_QTY_FIELDS:
+                kept_qty[key] = prev.get(key, 0)
+            restored.append(kept_qty)
+        merged_rows = restored
+    kept.extend(merged_rows)
+    return kept
+
+
+def _movement_bottles(row: dict[str, Any], kind: str) -> int:
+    """Bouteilles d'une vente, d'une entrée ou d'une perte."""
+    if row.get("_deleted"):
+        return 0
+    if kind == "vente" and row.get("noStock"):
+        return 0
+    qty = _stock_qty(row, "qty")
+    if kind != "vente":
+        return qty
+    packs = []
+    for key in ("formatQuantite", "packSize"):
+        try:
+            packs.append(int(round(float(row.get(key) or 0))))
+        except (TypeError, ValueError):
+            continue
+    pack = max(packs) if packs else 1
+    if pack < 1:
+        pack = 1
+    return qty * pack
+
+
+def _movement_bottle_map(rows: list[Any] | None, kind: str) -> dict[str, tuple[str, str, int]]:
+    """Id de ligne → (site, article, bouteilles), copié avant toute mutation."""
+    out: dict[str, tuple[str, str, int]] = {}
+    for row in rows or []:
+        if not isinstance(row, dict) or row.get("id") is None:
+            continue
+        out[str(row.get("id"))] = (
+            str(row.get("siteId") or ""),
+            str(row.get("article") or "").strip().casefold(),
+            _movement_bottles(row, kind),
+        )
+    return out
+
+
+def _movement_deltas(
+    before: dict[str, tuple[str, str, int]],
+    after: dict[str, tuple[str, str, int]],
+) -> dict[tuple[str, str], int]:
+    """Écart de bouteilles par article. Positif = plus de mouvement qu'avant."""
+    deltas: dict[tuple[str, str], int] = {}
+    for row_id in set(before) | set(after):
+        old = before.get(row_id)
+        new = after.get(row_id)
+        if old and new and (old[0], old[1]) == (new[0], new[1]):
+            delta = new[2] - old[2]
+            if delta:
+                key = (new[0], new[1])
+                deltas[key] = deltas.get(key, 0) + delta
+            continue
+        if old and old[2]:
+            key = (old[0], old[1])
+            deltas[key] = deltas.get(key, 0) - old[2]
+        if new and new[2]:
+            key = (new[0], new[1])
+            deltas[key] = deltas.get(key, 0) + new[2]
+    return deltas
+
+
+def _find_stock_item(stock: list[Any], site_id: str, article_cf: str) -> dict[str, Any] | None:
+    for item in stock or []:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("siteId") or "") != site_id:
+            continue
+        if str(item.get("article") or "").strip().casefold() == article_cf:
+            return item
+    return None
+
+
+def _consume_stock_bottles(item: dict[str, Any], bottles: int) -> None:
+    """Retire des bouteilles du frigo, puis de la réserve."""
+    remaining = max(0, int(bottles))
+    frigo = _stock_qty(item, "frigo")
+    take = min(frigo, remaining)
+    item["frigo"] = frigo - take
+    remaining -= take
+    if remaining > 0:
+        item["reserve"] = max(0, _stock_qty(item, "reserve") - remaining)
+
+
+def apply_stock_movement_deltas(
+    stock: list[Any],
+    deltas: dict[tuple[str, str], int],
+    kind: str,
+) -> None:
+    """Applique l'écart de ventes, d'achats ou de pertes sur les lignes stock."""
+    for (site_id, article_cf), delta in deltas.items():
+        if not delta or not article_cf:
+            continue
+        item = _find_stock_item(stock, site_id, article_cf)
+        if item is None:
+            continue
+        if kind == "entree":
+            if delta > 0:
+                item["entrees"] = _stock_qty(item, "entrees") + delta
+                item["reserve"] = _stock_qty(item, "reserve") + delta
+            else:
+                removed = -delta
+                item["entrees"] = max(0, _stock_qty(item, "entrees") - removed)
+                item["reserve"] = max(0, _stock_qty(item, "reserve") - removed)
+            continue
+        if delta > 0:
+            item["sorties"] = _stock_qty(item, "sorties") + delta
+            _consume_stock_bottles(item, delta)
+        else:
+            restored = -delta
+            item["sorties"] = max(0, _stock_qty(item, "sorties") - restored)
+            item["reserve"] = _stock_qty(item, "reserve") + restored
+
+
+def sync_stock_with_movements(state: dict[str, Any], before: dict[str, dict[str, tuple[str, str, int]]]) -> None:
+    """Recalcule le stock à partir des ventes, achats et pertes ajoutés ou retirés."""
+    stock = state.get("stock") or []
+    if not isinstance(stock, list):
+        return
+    kinds = (
+        ("stockEntrees", "entree"),
+        ("ventes", "vente"),
+        ("stockLosses", "perte"),
+    )
+    for key, kind in kinds:
+        after = _movement_bottle_map(state.get(key), kind)
+        deltas = _movement_deltas(before.get(key) or {}, after)
+        apply_stock_movement_deltas(stock, deltas, kind)
 
 
 def merge_next_id_dict(current: dict[str, Any], incoming: dict[str, Any] | None) -> dict[str, Any]:
@@ -2608,7 +2979,21 @@ def merge_auth_users_scoped(
             }
             if wa_new:
                 new_entry["waPhone"] = wa_new
+            new_entry["planningPermanent"] = _user_planning_permanent(pu, None)
             merged[un] = new_entry
+            continue
+
+        target_sites = {str(x) for x in (exist.get("allowedSiteIds") or []) if str(x) in site_set}
+        if (
+            s_role == "manager"
+            and str(exist.get("role", "")) == "manager"
+            and "planningPermanent" in pu
+            and bool(target_sites & allowed)
+            and str(exist.get("username", "")) != s_user
+        ):
+            flagged = dict(exist)
+            flagged["planningPermanent"] = bool(pu.get("planningPermanent"))
+            merged[un] = flagged
             continue
 
         if not may_manage_target(exist):
@@ -2659,17 +3044,24 @@ def merge_auth_users_scoped(
         if pwd:
             if str(exist.get("username", "")) == s_user:
                 entry["passwordChangedAt"] = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                entry["mustChangePassword"] = False
             else:
-                entry.pop("passwordChangedAt", None)
-        elif exist.get("passwordChangedAt"):
-            entry["passwordChangedAt"] = exist.get("passwordChangedAt")
+                # Reset par un tiers : forcer le renouvellement à la prochaine connexion.
+                entry["passwordChangedAt"] = PASSWORD_FORCE_CHANGE_AT
+                entry["mustChangePassword"] = True
+        else:
+            if exist.get("passwordChangedAt"):
+                entry["passwordChangedAt"] = exist.get("passwordChangedAt")
+            if "mustChangePassword" in exist:
+                entry["mustChangePassword"] = bool(exist.get("mustChangePassword"))
         if wa_upd:
             entry["waPhone"] = wa_upd
+        entry["planningPermanent"] = _user_planning_permanent(pu, exist)
         if exist.get("twoFactorSecret"):
             entry["twoFactorSecret"] = exist["twoFactorSecret"]
         if exist.get("twoFactorSecretPending"):
             entry["twoFactorSecretPending"] = exist["twoFactorSecretPending"]
-        merged[un] = entry
+        merged[un] = _preserve_user_license_fields(exist, entry)
 
     result = list(merged.values())
     if not any(str(u.get("role", "")) in ("superadmin", "admin", "manager") for u in result):
@@ -3196,6 +3588,7 @@ def _verify_commande_html(site_name: str | None, order_id: int, info: dict[str, 
         f"{date_html}"
         f"<div class=\"status\">{escape_html(status_label)}</div>{detail}"
         f"{items_html}"
+        f"{extra_html}"
         "<p class=\"meta\">Statut calculé en temps réel à l'instant du scan.</p>"
         "</div></body></html>"
     )
@@ -4121,6 +4514,7 @@ CREATE TABLE IF NOT EXISTS casier_mouvements_archive (row_id BIGSERIAL PRIMARY K
                             "displayName": str(u.get("displayName", "") or "").strip()[:120],
                             "waPhone": str(u.get("waPhone") or "").strip(),
                             "wa2faEnabled": bool(u.get("wa2faEnabled", False)),
+                            "planningPermanent": bool(u.get("planningPermanent", False)),
                         }
                         for u in s["auth"]["users"]
                     ],
@@ -4183,6 +4577,7 @@ CREATE TABLE IF NOT EXISTS casier_mouvements_archive (row_id BIGSERIAL PRIMARY K
                     "displayName": str(u.get("displayName", "") or "").strip()[:120],
                     "waPhone": str(u.get("waPhone") or "").strip(),
                     "wa2faEnabled": bool(u.get("wa2faEnabled", False)),
+                    "planningPermanent": bool(u.get("planningPermanent", False)),
                 }
                 for u in self._state["auth"]["users"]
                 if user_visible_in_public_state(u, session, site_ids)
@@ -4994,6 +5389,11 @@ CREATE TABLE IF NOT EXISTS casier_mouvements_archive (row_id BIGSERIAL PRIMARY K
                     {(str(r.get("siteId", "")), str(r.get("article", "")).lower()): stock_total(r) for r in (current.get("stock") or []) if isinstance(r, dict)}
                     if "stock" in payload else {}
                 )
+                _mov_before_g = {
+                    "ventes": _movement_bottle_map(current.get("ventes"), "vente"),
+                    "stockEntrees": _movement_bottle_map(current.get("stockEntrees"), "entree"),
+                    "stockLosses": _movement_bottle_map(current.get("stockLosses"), "perte"),
+                }
                 for _key in _GLOBAL_PATCH_KEYS:
                     if _key not in payload:
                         continue
@@ -5046,11 +5446,12 @@ CREATE TABLE IF NOT EXISTS casier_mouvements_archive (row_id BIGSERIAL PRIMARY K
                             ventes=current.get("ventes", []),
                         )
                     elif _key == "stock":
-                        current[_key] = merge_scoped_rows(
+                        current[_key] = merge_stock_rows(
                             current.get(_key, []),
                             payload[_key],
                             set(sid_list),
                             sid_list,
+                            allow_absolute=session_may_set_stock_qty_absolute(session),
                         )
                     else:
                         current[_key] = merge_scoped_rows(
@@ -5059,6 +5460,7 @@ CREATE TABLE IF NOT EXISTS casier_mouvements_archive (row_id BIGSERIAL PRIMARY K
                             set(sid_list),
                             sid_list,
                         )
+                sync_stock_with_movements(current, _mov_before_g)
                 if "pdjWorkDateBySite" in payload:
                     current["pdjWorkDateBySite"] = _sanitize_pdj_work_date_map(
                         payload.get("pdjWorkDateBySite") or {},
@@ -5112,11 +5514,24 @@ CREATE TABLE IF NOT EXISTS casier_mouvements_archive (row_id BIGSERIAL PRIMARY K
                             "wa2faEnabled": bool(user_data.get("wa2faEnabled", existing.get("wa2faEnabled", False))),
                             "displayName": dn_sup,
                         }
+                        if password:
+                            if str(session.get("username", "")) == username:
+                                user_entry["passwordChangedAt"] = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                                user_entry["mustChangePassword"] = False
+                            else:
+                                user_entry["passwordChangedAt"] = PASSWORD_FORCE_CHANGE_AT
+                                user_entry["mustChangePassword"] = True
+                        else:
+                            if existing.get("passwordChangedAt"):
+                                user_entry["passwordChangedAt"] = existing.get("passwordChangedAt")
+                            if "mustChangePassword" in existing:
+                                user_entry["mustChangePassword"] = bool(existing.get("mustChangePassword"))
                         if wa_sup:
                             user_entry["waPhone"] = wa_sup
+                        user_entry["planningPermanent"] = _user_planning_permanent(user_data, existing)
                         if existing.get("twoFactorSecret"):
                             user_entry["twoFactorSecret"] = existing["twoFactorSecret"]
-                        new_users.append(user_entry)
+                        new_users.append(_preserve_user_license_fields(existing, user_entry))
                     if is_partial_users:
                         # Mise à jour partielle (profil) : conserver les utilisateurs absents du payload
                         for eu in current["auth"]["users"]:
@@ -5201,6 +5616,11 @@ CREATE TABLE IF NOT EXISTS casier_mouvements_archive (row_id BIGSERIAL PRIMARY K
                 {(str(r.get("siteId", "")), str(r.get("article", "")).lower()): stock_total(r) for r in (current.get("stock") or []) if isinstance(r, dict)}
                 if "stock" in payload else {}
             )
+            _mov_before = {
+                "ventes": _movement_bottle_map(current.get("ventes"), "vente"),
+                "stockEntrees": _movement_bottle_map(current.get("stockEntrees"), "entree"),
+                "stockLosses": _movement_bottle_map(current.get("stockLosses"), "perte"),
+            }
             if "workShifts" in payload:
                 if str(session.get("role", "")).strip().lower() == "serveuse":
                     payload.pop("workShifts", None)  # ignorer silencieusement pour les serveuses
@@ -5282,10 +5702,19 @@ CREATE TABLE IF NOT EXISTS casier_mouvements_archive (row_id BIGSERIAL PRIMARY K
                         current[_key] = merge_scoped_rows(
                             current.get(_key, []), incoming_sc, allowed, sid_list
                         )
+                    elif _key == "stock":
+                        current[_key] = merge_stock_rows(
+                            current.get(_key, []),
+                            payload[_key],
+                            allowed,
+                            sid_list,
+                            allow_absolute=session_may_set_stock_qty_absolute(session),
+                        )
                     else:
                         current[_key] = merge_scoped_rows(
                             current.get(_key, []), payload[_key], allowed, sid_list
                         )
+            sync_stock_with_movements(current, _mov_before)
 
             if "pdjWorkDateBySite" in payload:
                 _prev_pdj = dict(current.get("pdjWorkDateBySite") or {})
@@ -5788,6 +6217,44 @@ class AppHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
+
+        if get_path == "/api/license":
+            session = self.require_session()
+            if session is None:
+                return
+            # Licence liée au compte (SaaS portail) prioritaire sur le mode serveur global
+            tenant = _tenant_license_for_session(session)
+            if tenant is not None:
+                self.send_json(HTTPStatus.OK, tenant)
+                return
+            status = _get_license_status_cached()
+            sites_used = 0
+            try:
+                with store._lock:
+                    sites_used = len([s for s in (store._state.get("sites") or []) if isinstance(s, dict)])
+            except Exception:
+                sites_used = 0
+            payload = status.payload or {}
+            body: dict[str, Any] = {
+                "required": _license_env_required(),
+                "state": status.state,
+                "message": status.message,
+                "customer": payload.get("cust") or None,
+                "expires": payload.get("exp") or None,
+                "daysLeft": status.days_left,
+                "sitesMax": payload.get("sites"),
+                "sitesUsed": sites_used,
+                "features": payload.get("feat") or [],
+                "scope": "server",
+            }
+            aids = store.all_site_ids()
+            if session_is_superadmin(session, all_site_ids=aids):
+                body["licenseId"] = payload.get("lid")
+                body["deploymentId"] = payload.get("dep")
+                body["integrator"] = payload.get("intg")
+            self.send_json(HTTPStatus.OK, body)
+            return
+
         if get_path == "/api/session":
             session = self.require_session(allow_password_expired=True)
             if session is None:
@@ -6004,6 +6471,46 @@ class AppHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         """Routeur principal des requêtes POST : dispatche vers chaque endpoint API selon le chemin."""
         post_path = (urlparse(self.path).path or "/").rstrip("/") or "/"
+
+        # Provisionnement tenant depuis le portail licences (secret partagé, pas de session cookie)
+        if post_path == "/api/internal/provision-client":
+            expected = os.environ.get("MAQUIS_PROVISION_SECRET", "").strip()
+            got = (self.headers.get("X-Provision-Secret") or "").strip()
+            if not expected or not got or not hmac.compare_digest(expected, got):
+                self.send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Provision non autorisée."})
+                return
+            body = self.read_json() or {}
+            boot = body.get("bootstrapAdmin") if isinstance(body.get("bootstrapAdmin"), dict) else body
+            if not isinstance(boot, dict):
+                self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Payload bootstrap invalide."})
+                return
+            try:
+                ok = _apply_license_bootstrap_admin(boot)
+            except Exception as exc:
+                print(f"[provision] erreur : {exc}", flush=True)
+                self.send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "Échec provisionnement."})
+                return
+            if not ok:
+                self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Bootstrap incomplet."})
+                return
+            site = boot.get("site") if isinstance(boot.get("site"), dict) else {}
+            self.send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "data": {
+                        "username": boot.get("username"),
+                        "siteId": site.get("id"),
+                        "siteName": site.get("nom"),
+                        "stockCount": len(boot.get("stock") or []),
+                        "deploymentId": boot.get("deploymentId"),
+                        "licenseId": boot.get("licenseId"),
+                    },
+                },
+                cache_control="no-store",
+            )
+            return
+
         if post_path == "/api/admin/restore-from-json":
             session = self.require_session()
             if session is None:
@@ -6645,6 +7152,7 @@ class AppHandler(BaseHTTPRequestHandler):
                     return
                 user_row["passwordHash"] = hash_password(new_password)
                 user_row["passwordChangedAt"] = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                user_row["mustChangePassword"] = False
                 store._write(store._state)
             audit_log("password_changed", {"ip": self.client_ip(), "username": username})
             self.send_json(
@@ -6790,6 +7298,12 @@ class AppHandler(BaseHTTPRequestHandler):
 
         if post_path.startswith("/api"):
             self.send_json(HTTPStatus.NOT_FOUND, {"error": "Route API introuvable. Verifiez que la derniere version du serveur est deployee."})
+            return
+        # Soumission HTML accidentelle (ex. formulaire login) → renvoyer vers l'app, pas une page 404.
+        if post_path in ("/", "/index.html", ""):
+            self.send_response(HTTPStatus.SEE_OTHER)
+            self.send_header("Location", "/")
+            self.end_headers()
             return
         self.send_error(HTTPStatus.NOT_FOUND)
 
@@ -6975,7 +7489,7 @@ class AppHandler(BaseHTTPRequestHandler):
             self.send_json(
                 HTTPStatus.FORBIDDEN,
                 {
-                    "error": "Changez votre mot de passe pour continuer (renouvellement mensuel).",
+                    "error": "Changez votre mot de passe pour continuer (renouvellement tous les 90 jours).",
                     "mustChangePassword": True,
                     "passwordMonth": current_password_month_ym(),
                 },
@@ -7256,6 +7770,7 @@ def _auto_open_next_day_after_close(state: dict[str, Any], site_id: str, closed_
 
 def _server_auto_close_site(site_id: str, d_str: str) -> None:
     """Clôture automatique d'un maquis pour une date donnée. Thread-safe via store._lock (RLock)."""
+    site_for_email: dict[str, Any] | None = None
     with store._lock:
         state = store._state
         # Vérification idempotente : déjà clôturé ?
@@ -7272,6 +7787,10 @@ def _server_auto_close_site(site_id: str, d_str: str) -> None:
             print(f"[auto-cloture] Site {site_id} {d_str}: {len(pending)} commande(s) en attente — clôture reportée.", flush=True)
             return
 
+        site_for_email = next(
+            (dict(s) for s in (state.get("sites") or []) if isinstance(s, dict) and str(s.get("id") or "") == site_id),
+            None,
+        )
         site_stock = [item for item in state.get("stock", []) if str(item.get("siteId", "")) == site_id]
         ventes_jour = [v for v in state.get("ventes", [])
                        if str(v.get("siteId", "")) == site_id
@@ -7456,6 +7975,8 @@ def _server_auto_close_site(site_id: str, d_str: str) -> None:
     })
     extra = f" → journée suivante {next_opened} ouverte auto" if next_opened else ""
     print(f"[auto-cloture] Site {site_id} clôturée pour le {d_str} (CA {ca_encaisse:.0f} FCFA, {len(ventes_jour)} ventes){extra}", flush=True)
+    if site_for_email:
+        _send_point_ventes_email_on_cloture(site_for_email, d_str)
 
 
 def _auto_cloture_check() -> None:
@@ -7563,6 +8084,8 @@ def _purge_expired_inmemory() -> None:
 _daily_email_sent: set[str] = set()
 _daily_email_sent_lock = threading.Lock()
 
+_license_status_cache = None
+
 
 def _parse_email_list(raw: str) -> list[str]:
     """Découpe une liste d'adresses e-mail séparées par virgule / point-virgule / espace."""
@@ -7647,6 +8170,11 @@ def _date_label_fr(iso_or_any: Any) -> str:
         y, m, d = day.split("-")
         return f"{d}/{m}/{y}"
     return raw or "—"
+
+
+def _send_time_hm() -> str:
+    """Heure locale HH:MM pour l'horodatage d'envoi du rapport."""
+    return time.strftime("%H:%M", time.localtime())
 
 
 def _open_supplier_creanciers(
@@ -7860,7 +8388,8 @@ def _format_daily_ventes_report(
 
     lines = [
         f"Point des ventes — {nom}",
-        f"Date : {date_label}",
+        f"Date comptable : {date_label}",
+        f"Envoi du rapport : {_date_label_fr(datetime.now().strftime('%Y-%m-%d'))} {_send_time_hm()}",
         "",
         f"Nombre de lignes de vente : {len(ventes_jour)}",
         f"CA ventes encaissées : {_fmt_fcfa_plain(ca_total)}",
@@ -7960,93 +8489,532 @@ def _send_email_async(to_addrs: list[str], subject: str, body: str, *, audit_eve
     threading.Thread(target=run, daemon=True, name="email-send").start()
 
 
-def _daily_email_report_check() -> None:
-    """Envoie le point des ventes de la veille à l'heure configurée (défaut 10:00) par maquis."""
+
+def _email_report_mode(site: dict[str, Any]) -> str:
+    """Mode d'envoi du point e-mail : cloture | heure | plage."""
+    mode = str((site or {}).get("emailDailyReportMode") or "cloture").strip().lower()
+    if mode in ("heure", "time", "fixed"):
+        return "heure"
+    if mode in ("plage", "window", "range"):
+        return "plage"
+    return "cloture"
+
+
+def _hhmm_to_mins(hhmm: str) -> int:
+    try:
+        h, m = str(hhmm or "00:00")[:5].split(":")
+        return int(h) * 60 + int(m)
+    except Exception:
+        return -1
+
+
+def _send_point_ventes_email_report(
+    site: dict[str, Any],
+    report_date: str,
+    *,
+    reason: str = "cloture",
+) -> None:
+    """Envoie le point des ventes (clôture ou planification horaire)."""
     if not _smtp_configured():
+        print(f"[email] {reason} ignoré : SMTP non configuré", flush=True)
+        return
+    if not isinstance(site, dict) or not site.get("emailDailyReportEnabled"):
+        return
+    site_id = str(site.get("id") or "")
+    day = str(report_date or "")[:10]
+    if not site_id or not day:
+        return
+    addrs = _parse_email_list(str(site.get("emailDailyReportAddresses") or ""))
+    if not addrs:
+        addrs = _parse_email_list(os.environ.get("EMAIL_DAILY_TO", ""))
+    if not addrs:
+        print(f"[email] {reason} site={site_id} date={day} : aucune adresse", flush=True)
         return
 
-    def _to_mins(hhmm: str) -> int:
-        try:
-            h, m = str(hhmm or "10:00")[:5].split(":")
-            return int(h) * 60 + int(m)
-        except Exception:
-            return -1
+    dedupe_key = f"{reason}|{site_id}|{day}"
+    with _daily_email_sent_lock:
+        if dedupe_key in _daily_email_sent:
+            print(f"[email] {reason} site={site_id} date={day} : déjà envoyé", flush=True)
+            return
+        _daily_email_sent.add(dedupe_key)
 
     try:
-        now = time.localtime()
-        today_str = time.strftime("%Y-%m-%d", now)
-        current_mins = _to_mins(time.strftime("%H:%M", now))
-        yesterday = (datetime.now().date() - timedelta(days=1)).strftime("%Y-%m-%d")
-
-        jobs: list[tuple[dict[str, Any], list[str], str]] = []
         with store._lock:
             state = store._state
-            for site in state.get("sites") or []:
-                if not isinstance(site, dict):
-                    continue
-                if not site.get("emailDailyReportEnabled"):
-                    continue
-                site_id = str(site.get("id") or "")
-                if not site_id:
-                    continue
-                report_time = str(site.get("emailDailyReportTime") or "10:00").strip() or "10:00"
-                due_mins = _to_mins(report_time)
-                if due_mins < 0 or current_mins < due_mins:
-                    continue
-                if current_mins > due_mins + 30:
-                    continue
-                addrs = _parse_email_list(str(site.get("emailDailyReportAddresses") or ""))
-                if not addrs:
-                    addrs = _parse_email_list(os.environ.get("EMAIL_DAILY_TO", ""))
-                if not addrs:
-                    continue
-                dedupe_key = f"{site_id}|{yesterday}|{today_str}"
-                with _daily_email_sent_lock:
-                    if dedupe_key in _daily_email_sent:
-                        continue
-                    _daily_email_sent.add(dedupe_key)
-                jobs.append((dict(site), addrs, yesterday))
-
             ventes_snap = list(state.get("ventes") or [])
             checks_snap = list(state.get("stockChecks") or [])
             recoveries_snap = list(state.get("creditRecoveries") or [])
             commandes_snap = list(state.get("commandes") or [])
-
-        for site, addrs, report_date in jobs:
-            nom = str(site.get("nom") or site.get("id") or "Maquis")
-            try:
-                y, m, d = report_date.split("-")
-                date_label = f"{d}/{m}/{y}"
-            except ValueError:
-                date_label = report_date
-            body = _format_daily_ventes_report(
-                site,
-                report_date,
-                ventes_snap,
-                checks_snap,
-                recoveries_snap,
-                commandes_snap,
-            )
-            subject = f"Point des ventes — {nom} — {date_label}"
-            _send_email_async(addrs, subject, body, audit_event="email_daily_ventes")
-            print(f"[email] Rapport quotidien planifié site={site.get('id')} date={report_date}", flush=True)
+        nom = str(site.get("nom") or site.get("id") or "Maquis")
+        try:
+            y, m, d = day.split("-")
+            date_label = f"{d}/{m}/{y}"
+        except ValueError:
+            date_label = day
+        body = _format_daily_ventes_report(
+            site, day, ventes_snap, checks_snap, recoveries_snap, commandes_snap
+        )
+        subject = f"Point des ventes — {nom} — journée comptable {date_label}"
+        _send_email_async(addrs, subject, body, audit_event=f"email_{reason}_ventes")
+        print(f"[email] Rapport {reason} site={site_id} date={day} → {', '.join(addrs)}", flush=True)
     except Exception as exc:
-        print(f"[email] Erreur daily report : {exc}", flush=True)
+        print(f"[email] Erreur rapport {reason} site={site_id}: {exc}", flush=True)
+        with _daily_email_sent_lock:
+            _daily_email_sent.discard(dedupe_key)
+
+
+def _daily_email_schedule_check() -> None:
+    """Envoie le point des ventes selon l'heure / plage configurée par maquis (pas à la clôture)."""
+    if not _smtp_configured():
+        return
+    try:
+        now = time.localtime()
+        today_str = time.strftime("%Y-%m-%d", now)
+        current_mins = _hhmm_to_mins(time.strftime("%H:%M", now))
+        yesterday = (datetime.now().date() - timedelta(days=1)).strftime("%Y-%m-%d")
+
+        jobs: list[tuple[dict[str, Any], str]] = []
+        with store._lock:
+            state = store._state
+            for site in state.get("sites") or []:
+                if not isinstance(site, dict) or not site.get("emailDailyReportEnabled"):
+                    continue
+                mode = _email_report_mode(site)
+                if mode == "cloture":
+                    continue
+                site_id = str(site.get("id") or "")
+                if not site_id:
+                    continue
+                addrs = _parse_email_list(str(site.get("emailDailyReportAddresses") or ""))
+                if not addrs and not _parse_email_list(os.environ.get("EMAIL_DAILY_TO", "")):
+                    continue
+
+                due = False
+                if mode == "heure":
+                    due_mins = _hhmm_to_mins(str(site.get("emailDailyReportTime") or "10:00"))
+                    if due_mins < 0:
+                        continue
+                    # Fenêtre de 30 minutes après l'heure choisie
+                    if current_mins < due_mins or current_mins > due_mins + 30:
+                        continue
+                    due = True
+                elif mode == "plage":
+                    start_m = _hhmm_to_mins(str(site.get("emailDailyReportTimeStart") or "09:00"))
+                    end_m = _hhmm_to_mins(str(site.get("emailDailyReportTimeEnd") or "11:00"))
+                    if start_m < 0 or end_m < 0:
+                        continue
+                    if start_m <= end_m:
+                        in_range = start_m <= current_mins <= end_m
+                    else:
+                        # Plage qui chevauche minuit
+                        in_range = current_mins >= start_m or current_mins <= end_m
+                    if not in_range:
+                        continue
+                    due = True
+                if not due:
+                    continue
+                # Une seule fois par jour calendaire d'envoi pour la veille
+                dedupe_probe = f"schedule|{site_id}|{yesterday}"
+                with _daily_email_sent_lock:
+                    if dedupe_probe in _daily_email_sent:
+                        continue
+                jobs.append((dict(site), yesterday))
+
+        for site, report_date in jobs:
+            # La dédup est gérée dans _send_point_ventes_email_report (clé schedule|site|date)
+            _send_point_ventes_email_report(site, report_date, reason="schedule")
+    except Exception as exc:
+        print(f"[email] Erreur schedule report : {exc}", flush=True)
+
+
+def _send_point_ventes_email_on_cloture(
+    site: dict[str, Any],
+    report_date: str,
+    *,
+    ventes: list[dict[str, Any]] | None = None,
+    stock_checks: list[dict[str, Any]] | None = None,
+    credit_recoveries: list[dict[str, Any]] | None = None,
+    commandes: list[dict[str, Any]] | None = None,
+) -> None:
+    """Envoie le point à la clôture uniquement si le maquis est en mode « cloture »."""
+    if not isinstance(site, dict):
+        return
+    if _email_report_mode(site) != "cloture":
+        print(
+            f"[email] Clôture site={site.get('id')} : mode={_email_report_mode(site)} — pas d'envoi à la clôture",
+            flush=True,
+        )
+        return
+    _send_point_ventes_email_report(site, report_date, reason="cloture")
+
+
+
+def _tenant_license_for_session(session: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Statut licence commerciale lié au compte (provision portail), si présent.
+
+    Uniquement les champs licence du **compte connecté** — jamais ceux d'un maquis
+    accessible (un superadmin éditeur voit tous les sites clients et ne doit pas
+    hériter de la licence d'un autre client).
+    """
+    if not session:
+        return None
+    username = str(session.get("username") or "").strip()
+    if not username:
+        return None
+    # Comptes plateforme éditeur : pas de licence SaaS client
+    if username.strip().lower() in ("admin", "tanoh"):
+        return None
+    with store._lock:
+        users = list((store._state.get("auth") or {}).get("users") or [])
+        user = auth_user_row_by_username(username, users)
+        sites = list(store._state.get("sites") or [])
+    if not user:
+        return None
+    license_id = str(user.get("licenseId") or "").strip()
+    dep_id = str(user.get("licenseDeploymentId") or "").strip()
+    if not license_id and not dep_id:
+        return None
+    expires = str(user.get("licenseExpires") or "")
+    sites_max = user.get("licenseSitesMax")
+    customer = str(user.get("licenseCustomer") or "")
+
+    # Compter les maquis liés à ce déploiement / autorisés
+    sites_used = 0
+    for s in sites:
+        if not isinstance(s, dict):
+            continue
+        sid = str(s.get("id") or "")
+        if dep_id and str(s.get("licenseDeploymentId") or "") == dep_id:
+            sites_used += 1
+        elif sid in {str(x) for x in (user.get("allowedSiteIds") or []) if str(x)}:
+            sites_used += 1
+    # éviter double comptage
+    if dep_id:
+        sites_used = len(
+            [
+                s
+                for s in sites
+                if isinstance(s, dict) and str(s.get("licenseDeploymentId") or "") == dep_id
+            ]
+        )
+        if sites_used == 0:
+            sites_used = len([x for x in (user.get("allowedSiteIds") or []) if str(x)])
+
+    state = "ok"
+    message = "Licence client active (liée au compte)."
+    days_left = None
+    if expires:
+        try:
+            exp_d = datetime.strptime(expires[:10], "%Y-%m-%d").date()
+            today = datetime.now(timezone.utc).date()
+            days_left = (exp_d - today).days
+            if days_left < 0:
+                state = "expired"
+                message = "Licence client expirée — contactez l'éditeur pour renouveler."
+            elif days_left <= 7:
+                state = "grace"
+                message = f"Licence client bientôt expirée ({days_left} j. restants)."
+            else:
+                message = "Licence client valide."
+        except ValueError:
+            state = "invalid"
+            message = "Date d'expiration de licence invalide."
+
+    return {
+        "required": True,
+        "state": state,
+        "message": message,
+        "customer": customer or None,
+        "expires": expires or None,
+        "daysLeft": days_left,
+        "sitesMax": sites_max,
+        "sitesUsed": sites_used,
+        "features": [],
+        "licenseId": license_id or None,
+        "deploymentId": dep_id or None,
+        "scope": "account",
+    }
+
+
+def _license_env_required() -> bool:
+    """True si MAQUIS_LICENSE_REQUIRED active la validation au démarrage."""
+    return str(os.environ.get("MAQUIS_LICENSE_REQUIRED", "0")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _license_grace_days() -> int:
+    try:
+        return max(0, int(os.environ.get("MAQUIS_LICENSE_GRACE_DAYS", "7") or "7"))
+    except (TypeError, ValueError):
+        return 7
+
+
+def _refresh_license_status_cache() -> Any:
+    """Recalcule et mémorise le statut de licence courant."""
+    global _license_status_cache
+    required = _license_env_required()
+    token = mm_license.read_license_token(path=BASE_DIR / "license.key")
+    secret = os.environ.get("MAQUIS_LICENSE_SECRET", "").strip()
+    dep = os.environ.get("MAQUIS_DEPLOYMENT_ID", "").strip()
+    _license_status_cache = mm_license.license_status(
+        required=required,
+        token=token,
+        secret=secret,
+        deployment_id=dep,
+        grace_days=_license_grace_days(),
+    )
+    return _license_status_cache
+
+
+def _get_license_status_cached() -> Any:
+    global _license_status_cache
+    if _license_status_cache is None:
+        return _refresh_license_status_cache()
+    return _license_status_cache
+
+
+def _enforce_license_at_startup() -> None:
+    """Valide la licence au démarrage si requise ; sinon mode ouvert."""
+    # Sync optionnelle depuis le portail avant contrôle
+    try:
+        _license_online_sync_once(quiet=True)
+    except Exception as exc:
+        print(f"[license] sync portail (démarrage) : {exc}", flush=True)
+    status = _refresh_license_status_cache()
+    if status.state == "disabled":
+        print("[license] non requise (mode ouvert) — MAQUIS_LICENSE_REQUIRED non activé.", flush=True)
+        return
+    if status.state in ("ok", "grace"):
+        cust = (status.payload or {}).get("cust", "?")
+        exp = (status.payload or {}).get("exp") or "perpétuelle"
+        print(f"[license] OK — client={cust} exp={exp} state={status.state}", flush=True)
+        if status.state == "grace":
+            print(f"[license] ATTENTION : {status.message}", flush=True)
+        try:
+            audit_log("license_ok", {"state": status.state, "customer": cust})
+        except Exception:
+            pass
+        return
+    print(f"[license] REFUSÉ — {status.message}", flush=True)
+    try:
+        audit_log("license_invalid", {"state": status.state})
+    except Exception:
+        pass
+    raise SystemExit(2)
+
+
+def _apply_license_bootstrap_admin(bootstrap: dict[str, Any]) -> bool:
+    """Crée le superadmin lié à la licence + maquis + stock boissons. Retourne True si écriture."""
+    if not isinstance(bootstrap, dict):
+        return False
+    username = str(bootstrap.get("username") or "").strip()
+    password = str(bootstrap.get("password") or "")
+    if not username or not password:
+        return False
+    dep_id = str(bootstrap.get("deploymentId") or os.environ.get("MAQUIS_DEPLOYMENT_ID") or "").strip()
+    license_id = str(bootstrap.get("licenseId") or "").strip()
+    site = bootstrap.get("site") if isinstance(bootstrap.get("site"), dict) else None
+    stock_rows = bootstrap.get("stock") if isinstance(bootstrap.get("stock"), list) else []
+
+    with store._lock:
+        state = store._state
+        sites = list(state.get("sites") or [])
+        stock = list(state.get("stock") or [])
+        next_id = dict(state.get("nextId") or {})
+
+        site_id = ""
+        if site and site.get("id") and site.get("nom"):
+            site_id = str(site.get("id"))
+            site_row = dict(site)
+            site_row["licenseDeploymentId"] = dep_id
+            site_row["licenseId"] = license_id
+            site_row["licenseExpires"] = str(bootstrap.get("expires") or "")
+            site_row["licenseSitesMax"] = bootstrap.get("sitesMax")
+            site_row["licenseCustomer"] = str(bootstrap.get("customer") or "")
+            existing_site = next((s for s in sites if str(s.get("id")) == site_id), None)
+            if existing_site is None:
+                sites = [*sites, site_row]
+            else:
+                sites = [
+                    ({**s, **{k: site_row[k] for k in (
+                        "licenseDeploymentId", "licenseId", "licenseExpires",
+                        "licenseSitesMax", "licenseCustomer",
+                    ) if k in site_row}} if str(s.get("id")) == site_id else s)
+                    for s in sites
+                ]
+
+            # Ajouter le stock uniquement s'il n'y a encore aucune ligne pour ce site
+            has_stock = any(str(s.get("siteId") or "") == site_id for s in stock if isinstance(s, dict))
+            if not has_stock and stock_rows:
+                max_stock_id = 0
+                for s in stock:
+                    try:
+                        max_stock_id = max(max_stock_id, int(s.get("id") or 0))
+                    except (TypeError, ValueError):
+                        pass
+                try:
+                    cursor = max(int(next_id.get("stock") or 1), max_stock_id + 1)
+                except (TypeError, ValueError):
+                    cursor = max_stock_id + 1
+                new_stock: list[dict[str, Any]] = []
+                for raw in stock_rows:
+                    if not isinstance(raw, dict):
+                        continue
+                    row = dict(raw)
+                    row["id"] = cursor
+                    row["siteId"] = site_id
+                    new_stock.append(row)
+                    cursor += 1
+                stock = [*stock, *new_stock]
+                next_id["stock"] = cursor
+
+        auth = state.setdefault("auth", {})
+        users = list(auth.get("users") or [])
+        allowed = [site_id] if site_id else [
+            str(s.get("id")) for s in sites if isinstance(s, dict) and s.get("id")
+        ]
+        new_row = {
+            "username": username,
+            "passwordHash": hash_password(password),
+            "role": "superadmin",
+            "allowedSiteIds": allowed,
+            "mustChangePassword": True,
+            "passwordChangedAt": PASSWORD_FORCE_CHANGE_AT,
+            "licenseBootstrap": True,
+            "licenseDeploymentId": dep_id,
+            "licenseId": license_id,
+            "licenseExpires": str(bootstrap.get("expires") or ""),
+            "licenseSitesMax": bootstrap.get("sitesMax"),
+            "licenseCustomer": str(bootstrap.get("customer") or ""),
+            "licenseToken": str(bootstrap.get("token") or ""),
+        }
+        existing = auth_user_row_by_username(username, users)
+        if existing:
+            updated = []
+            for u in users:
+                if str(u.get("username") or "").strip().lower() == username.lower():
+                    merged = {**u, **new_row}
+                    # conserver les maquis déjà autorisés en plus du nouveau
+                    old_sites = [str(x) for x in (u.get("allowedSiteIds") or []) if str(x)]
+                    merged["allowedSiteIds"] = list(dict.fromkeys([*old_sites, *allowed]))
+                    updated.append(merged)
+                else:
+                    updated.append(u)
+            auth["users"] = updated
+        else:
+            auth["users"] = [*users, new_row]
+
+        state["sites"] = sites
+        state["stock"] = stock
+        state["nextId"] = next_id
+        store._write(state)
+
+    try:
+        audit_log(
+            "license_bootstrap_admin",
+            {
+                "username": username,
+                "role": "superadmin",
+                "deploymentId": dep_id,
+                "licenseId": license_id,
+                "siteId": site_id,
+                "stockCount": len(stock_rows or []),
+            },
+        )
+    except Exception:
+        pass
+    print(
+        f"[license] Bootstrap : superadmin={username} maquis={site_id or '-'} stock={len(stock_rows or [])}",
+        flush=True,
+    )
+    return True
+
+
+def _license_online_sync_once(*, quiet: bool = False) -> None:
+    """Tire la licence active depuis le portail si MAQUIS_LICENSE_SERVER_URL est défini."""
+    url = os.environ.get("MAQUIS_LICENSE_SERVER_URL", "").strip()
+    if not url:
+        return
+    dep = os.environ.get("MAQUIS_DEPLOYMENT_ID", "").strip()
+    secret = os.environ.get("MAQUIS_LICENSE_SECRET", "").strip()
+    if not dep or not secret:
+        if not quiet:
+            print("[license] sync ignorée : DEPLOYMENT_ID / LICENSE_SECRET manquants", flush=True)
+        return
+    try:
+        from license_sync import claim_bootstrap_on_server, sync_license_once
+    except ImportError:
+        print("[license] license_sync.py manquant — sync désactivée", flush=True)
+        return
+    result = sync_license_once(
+        server_url=url,
+        deployment_id=dep,
+        license_secret=secret,
+        license_path=BASE_DIR / "license.key",
+    )
+    if result.get("changed"):
+        _refresh_license_status_cache()
+        print(
+            f"[license] renouvellement en ligne appliqué — lid={result.get('licenseId')} exp={result.get('expires') or 'perpétuelle'}",
+            flush=True,
+        )
+        try:
+            audit_log("license_online_sync", {"licenseId": result.get("licenseId"), "expires": result.get("expires")})
+        except Exception:
+            pass
+    elif not quiet:
+        print("[license] sync portail : déjà à jour", flush=True)
+
+    boot = result.get("bootstrapAdmin")
+    if isinstance(boot, dict) and boot.get("username") and boot.get("password"):
+        try:
+            if _apply_license_bootstrap_admin(boot):
+                claim_bootstrap_on_server(
+                    server_url=url,
+                    deployment_id=dep,
+                    license_secret=secret,
+                    username=str(boot.get("username") or ""),
+                )
+        except Exception as exc:
+            print(f"[license] bootstrap admin échoué : {exc}", flush=True)
+
+
+def _start_license_sync_thread() -> None:
+    """Boucle de fond : renouvelle la licence depuis le portail (si configuré)."""
+    url = os.environ.get("MAQUIS_LICENSE_SERVER_URL", "").strip()
+    if not url:
+        return
+    try:
+        interval = int(os.environ.get("MAQUIS_LICENSE_SYNC_HOURS", "6") or "6")
+    except ValueError:
+        interval = 6
+    interval = max(1, interval)
+    sleep_sec = interval * 3600
+
+    def loop() -> None:
+        while True:
+            time.sleep(sleep_sec)
+            try:
+                _license_online_sync_once(quiet=False)
+            except Exception as exc:
+                print(f"[license] sync portail échouée : {exc}", flush=True)
+
+    threading.Thread(target=loop, daemon=True, name="license-sync").start()
+    print(f"[license] Sync portail activée → {url} (toutes les {interval} h)", flush=True)
 
 
 def _start_auto_cloture_thread() -> None:
     """Lance le thread d'arrière-plan qui vérifie périodiquement les clôtures automatiques."""
     def loop() -> None:
-        """Boucle de fond : vérifie chaque minute les clôtures dues et purge les sessions expirées."""
+        """Boucle de fond : clôtures auto, e-mails planifiés, purge sessions."""
         while True:
             time.sleep(60)
             _auto_cloture_check()
-            _daily_email_report_check()
+            _daily_email_schedule_check()
             _purge_expired_inmemory()
     threading.Thread(target=loop, daemon=True, name="auto-cloture").start()
     print("[auto-cloture] Planificateur de clôture automatique démarré.", flush=True)
     if _smtp_configured():
-        print("[email] SMTP configuré — rapports quotidiens activables par maquis (défaut 10:00).", flush=True)
+        print("[email] SMTP configuré — point des ventes : clôture / heure / plage (paramétrable par maquis).", flush=True)
     else:
         print("[email] SMTP non configuré (SMTP_HOST / SMTP_FROM) — rapports e-mail désactivés.", flush=True)
 
@@ -8079,6 +9047,8 @@ def main() -> None:
             message += f" Derniere erreur: {last_error}"
         raise OSError(message)
 
+    _enforce_license_at_startup()
+    _start_license_sync_thread()
     _start_auto_cloture_thread()
     print(f"Maquis Manager server running on http://127.0.0.1:{bound_port}", flush=True)
     print(f"Storage mode: {STORAGE_MODE}", flush=True)

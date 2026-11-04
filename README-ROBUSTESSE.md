@@ -57,8 +57,28 @@ powershell -ExecutionPolicy Bypass -File ".\backup_onedrive.ps1"
 
 - Ouvre **Planificateur de tâches** → **Créer une tâche**
 - Déclencheur: chaque jour (ex: 23h00)
-- Action:
-  - Programme: `powershell.exe`
-  - Arguments:
-    - `-ExecutionPolicy Bypass -File "C:\COURS INPHB IC 2026\gestion cave\backup_onedrive.ps1"`
+    - Action:
+      - Programme: `powershell.exe`
+      - Arguments:
+        - `-ExecutionPolicy Bypass -File "C:\COURS INPHB IC 2026\gestion cave\backup_onedrive.ps1"`
+
+## 5) Licences (Éditeur → Intégrateur → Client)
+
+Protocole :
+
+1. **Éditeur** (vous) : secret maître `MAQUIS_LICENSE_MASTER_SECRET` uniquement sur votre machine.
+2. Créer un déploiement :
+   ```powershell
+   $env:MAQUIS_LICENSE_MASTER_SECRET="..."
+   python scripts/gen_license.py --new-deployment client-xyz-prod
+   ```
+   → fournit `MAQUIS_DEPLOYMENT_ID` + `MAQUIS_LICENSE_SECRET` à l’intégrateur.
+3. Émettre la licence :
+   ```powershell
+   python scripts/gen_license.py --deployment-id client-xyz-prod --customer "Nom Client" --integrator "ICGL" --sites 5 --expires 2027-12-31 --out license.key
+   ```
+4. **Intégrateur** : dépose `license.key` sur le serveur client + variables env (`MAQUIS_LICENSE_REQUIRED=1`, secret, deployment id).
+5. **Client final** : utilise l’app ; statut visible dans Paramètres → Administration.
+
+Cave des Amis reste en **mode ouvert** tant que `MAQUIS_LICENSE_REQUIRED` n’est pas activé.
 

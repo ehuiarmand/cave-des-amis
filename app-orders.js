@@ -18,6 +18,7 @@ const API = {
   twoFaSetup: "/api/2fa/setup",
   twoFaEnable: "/api/2fa/enable",
   twoFaDisable: "/api/2fa/disable",
+  license: "/api/license",
 };
 
 /** Retire username/password/OTP de la barre d'adresse s'ils ont fuité via un submit GET. */
@@ -2600,12 +2601,12 @@ async function requireReauth() {
   });
 }
 
-function showToast(message) {
+function showToast(message, durationMs = 2200) {
   const toast = document.getElementById("toast");
   toast.textContent = message;
   toast.classList.add("show");
   clearTimeout(showToast.timer);
-  showToast.timer = setTimeout(() => toast.classList.remove("show"), 2200);
+  showToast.timer = setTimeout(() => toast.classList.remove("show"), durationMs);
 }
 
 function emptyState(title, message) {
@@ -4089,6 +4090,11 @@ function schedulableStaffForCurrentSite() {
   });
 }
 
+function planningStaffIsPermanent(username) {
+  const user = (state?.auth?.users || []).find((u) => String(u.username || "") === String(username || ""));
+  return Boolean(user?.planningPermanent);
+}
+
 /** Personnes cochées pour la rotation, dans l'ordre affiché. */
 function getRotationStaffOrder() {
   const wrap = document.getElementById("ws-rotation-staff-list");
@@ -4096,6 +4102,23 @@ function getRotationStaffOrder() {
   return [...wrap.querySelectorAll(".ws-rotation-staff-cb:checked")]
     .map((cb) => String(cb.value || "").trim())
     .filter(Boolean);
+}
+
+/** Personnes cochées : permanentes tous les jours, les autres en rotation. */
+function getPlanningRotationSelection() {
+  const wrap = document.getElementById("ws-rotation-staff-list");
+  if (!wrap) return { permanent: [], rotating: [] };
+  const permanent = [];
+  const rotating = [];
+  wrap.querySelectorAll(".planning-rotation-staff-row").forEach((row) => {
+    const cb = row.querySelector(".ws-rotation-staff-cb");
+    if (!cb?.checked) return;
+    const username = String(cb.value || "").trim();
+    if (!username) return;
+    if (row.querySelector(".ws-rotation-kind")?.value === "permanent") permanent.push(username);
+    else rotating.push(username);
+  });
+  return { permanent, rotating };
 }
 
 /** Qui travaille ce jour (index 0 = premier jour de la période). */
@@ -4115,6 +4138,12 @@ function renderRotationStaffList() {
   if (!wrap) return;
   const staff = schedulableStaffForCurrentSite();
   const prev = new Set(getRotationStaffOrder());
+  const prevKind = new Map();
+  wrap.querySelectorAll(".ws-rotation-kind").forEach((sel) => {
+    const row = sel.closest(".planning-rotation-staff-row");
+    const username = row?.querySelector(".ws-rotation-staff-cb")?.value;
+    if (username) prevKind.set(username, sel.value === "permanent");
+  });
   if (!staff.length) {
     wrap.innerHTML = `<p class="muted" style="font-size:0.86rem;margin:0">Aucune serveuse/gérante sur ce maquis.</p>`;
     return;
@@ -4123,15 +4152,22 @@ function renderRotationStaffList() {
     const un = escapeHtml(u.username);
     const label = escapeHtml(staffDisplayName(u.username));
     const checked = prev.size ? prev.has(u.username) : true;
-    return `<label class="planning-rotation-staff-row">
+    const permanent = prevKind.has(u.username) ? prevKind.get(u.username) : planningStaffIsPermanent(u.username);
+    return `<div class="planning-rotation-staff-row">
       <span class="planning-rotation-order" aria-hidden="true">${i + 1}</span>
-      <input type="checkbox" class="ws-rotation-staff-cb" value="${un}" ${checked ? "checked" : ""}>
-      <span>${label} <span class="muted">(${un})</span></span>
+      <label class="planning-rotation-include">
+        <input type="checkbox" class="ws-rotation-staff-cb" value="${un}" ${checked ? "checked" : ""}>
+        <span>${label} <span class="muted">(${un})</span></span>
+      </label>
+      <select class="ws-rotation-kind" data-user="${un}" aria-label="Planning de ${label}">
+        <option value="rotation" ${permanent ? "" : "selected"}>En rotation</option>
+        <option value="permanent" ${permanent ? "selected" : ""}>Permanent</option>
+      </select>
       <span class="planning-rotation-move">
         <button type="button" class="mini-btn ws-rotation-up" data-user="${un}" aria-label="Monter">↑</button>
         <button type="button" class="mini-btn ws-rotation-down" data-user="${un}" aria-label="Descendre">↓</button>
       </span>
-    </label>`;
+    </div>`;
   }).join("");
   wrap.querySelectorAll(".ws-rotation-up").forEach((btn) => {
     btn.addEventListener("click", (e) => {
@@ -4148,7 +4184,55 @@ function renderRotationStaffList() {
   wrap.querySelectorAll(".ws-rotation-staff-cb").forEach((cb) => {
     cb.addEventListener("change", renderRotationPreview);
   });
+  wrap.querySelectorAll(".ws-rotation-kind").forEach((sel) => {
+    sel.addEventListener("change", () => {
+      savePlanningPermanentChoice(sel.dataset.user, sel.value === "permanent").catch(handleApiError);
+    });
+  });
   renderRotationPreview();
+}
+
+async function savePlanningPermanentChoice(username, permanent) {
+  if (!canManageTeamSchedule()) {
+    showToast("Réservé au gérant ou à un administrateur.");
+    return;
+  }
+  const name = String(username || "").trim();
+  const users = state?.auth?.users || [];
+  const idx = users.findIndex((u) => String(u.username || "") === name);
+  if (idx < 0) return;
+  const current = users[idx];
+  const next = Boolean(permanent);
+  if (Boolean(current.planningPermanent) === next) {
+    renderRotationPreview();
+    return;
+  }
+  const previous = Boolean(current.planningPermanent);
+  state.auth.users[idx] = { ...current, planningPermanent: next };
+  const payload = {
+    username: current.username,
+    role: current.role,
+    allowedSiteIds: [...(current.allowedSiteIds || [])],
+    displayName: current.displayName || "",
+    waPhone: current.waPhone || "",
+    wa2faEnabled: Boolean(current.wa2faEnabled),
+    planningPermanent: next,
+  };
+  try {
+    await persistState({ auth: { users: [payload], partial: true } });
+    const savedIdx = (state.auth?.users || []).findIndex((u) => String(u.username || "") === name);
+    if (savedIdx >= 0 && Boolean(state.auth.users[savedIdx].planningPermanent) !== next) {
+      state.auth.users[savedIdx] = { ...state.auth.users[savedIdx], planningPermanent: next };
+    }
+    renderRotationPreview();
+    showToast(next ? `${staffDisplayName(name)} : planning permanent.` : `${staffDisplayName(name)} : en rotation.`);
+  } catch (err) {
+    const backIdx = (state.auth?.users || []).findIndex((u) => String(u.username || "") === name);
+    if (backIdx >= 0) state.auth.users[backIdx] = { ...state.auth.users[backIdx], planningPermanent: previous };
+    const sel = [...document.querySelectorAll(".ws-rotation-kind")].find((el) => el.dataset.user === name);
+    if (sel) sel.value = previous ? "permanent" : "rotation";
+    throw err;
+  }
 }
 
 function moveRotationStaffRow(username, delta) {
@@ -4169,7 +4253,8 @@ function moveRotationStaffRow(username, delta) {
 function renderRotationPreview() {
   const el = document.getElementById("ws-rotation-preview");
   if (!el) return;
-  const staff = getRotationStaffOrder();
+  const { permanent, rotating } = getPlanningRotationSelection();
+  const staff = [...permanent, ...rotating];
   const workDays = Math.max(1, Math.min(7, Number(document.getElementById("ws-rotation-work-days")?.value) || 2));
   const teamSize = Math.max(1, Math.min(5, Number(document.getElementById("ws-rotation-team-size")?.value) || 1));
   const bounds = planningDisplayBounds();
@@ -4181,7 +4266,7 @@ function renderRotationPreview() {
       : "Renseignez Du / Au en haut (bouton « Ce mois » pour tout le mois).";
   }
   if (!staff.length) {
-    el.textContent = "Cochez au moins une personne dans la rotation.";
+    el.textContent = "Cochez au moins une personne.";
     return;
   }
   if (!days.length) {
@@ -4192,24 +4277,29 @@ function renderRotationPreview() {
     el.textContent = "Période trop longue (max. 62 jours pour la génération automatique).";
     return;
   }
-  if (teamSize > staff.length) {
-    el.textContent = "Réduisez « Personnes en service / jour » ou ajoutez des personnes.";
+  if (rotating.length && teamSize > rotating.length) {
+    el.textContent = "Réduisez « Personnes en service / jour » ou ajoutez des personnes en rotation.";
     return;
   }
   const sample = days.slice(0, 4).map((date, i) => {
-    const who = staffUsernamesForRotationDay(i, staff, workDays, teamSize).map(staffDisplayName).join(" + ");
+    const rotatingWho = rotating.length ? staffUsernamesForRotationDay(i, rotating, workDays, teamSize) : [];
+    const who = [...permanent, ...rotatingWho].map(staffDisplayName).join(" + ");
     return `${formatDateDdMmYyyy(date)} : ${who}`;
   }).join(" · ");
-  const restHint = staff.length >= 2 && teamSize === 1
-    ? ` Chaque personne : ${workDays} j. de suite puis repos pendant que les autres assurent.`
+  const permanentHint = permanent.length
+    ? ` Permanents tous les jours : ${permanent.map(staffDisplayName).join(", ")}.`
     : "";
-  el.textContent = `${days.length} jour(s), ${staff.length} en rotation — aperçu : ${sample}…${restHint}`;
+  const restHint = rotating.length >= 2 && teamSize === 1
+    ? ` En rotation : ${workDays} j. de suite puis repos.`
+    : "";
+  el.textContent = `${days.length} jour(s) — aperçu : ${sample}…${permanentHint}${restHint}`;
 }
 
 function buildRotationShiftsForPeriod({
   startIso,
   endIso,
   staffOrder,
+  permanentUsernames = [],
   workDays,
   teamSize,
   startTime,
@@ -4220,11 +4310,14 @@ function buildRotationShiftsForPeriod({
   const days = planningDatesBetween(startIso, endIso);
   const now = new Date().toISOString();
   const out = [];
+  const permanent = permanentUsernames || [];
   let nextId = Number(state.nextId?.workShift) || 100;
   for (let i = 0; i < days.length; i++) {
     const date = days[i];
-    const users = staffUsernamesForRotationDay(i, staffOrder, workDays, teamSize);
+    const rotating = staffOrder.length ? staffUsernamesForRotationDay(i, staffOrder, workDays, teamSize) : [];
+    const users = [...new Set([...permanent, ...rotating])];
     for (const username of users) {
+      const isPermanent = permanent.includes(username);
       out.push({
         id: nextId++,
         siteId,
@@ -4232,7 +4325,7 @@ function buildRotationShiftsForPeriod({
         date,
         startTime,
         endTime,
-        note: note || "Rotation auto",
+        note: isPermanent ? "Permanent" : (note || "Rotation auto"),
         createdBy: sessionUser,
         createdAt: now,
         updatedAt: now,
@@ -4249,7 +4342,8 @@ async function generatePlanningRotationFromForm() {
     showToast("Réservé au gérant ou à un administrateur.");
     return;
   }
-  const staffOrder = getRotationStaffOrder();
+  const { permanent, rotating } = getPlanningRotationSelection();
+  const staffOrder = rotating;
   const workDays = Math.max(1, Math.min(7, Number(document.getElementById("ws-rotation-work-days")?.value) || 2));
   const teamSize = Math.max(1, Math.min(5, Number(document.getElementById("ws-rotation-team-size")?.value) || 1));
   const startTime = document.getElementById("ws-rotation-start")?.value?.trim() || "18:00";
@@ -4257,12 +4351,12 @@ async function generatePlanningRotationFromForm() {
   const replace = Boolean(document.getElementById("ws-rotation-replace")?.checked);
   const bounds = planningDisplayBounds();
   const siteId = String(currentSiteId() || "");
-  if (!staffOrder.length) { showToast("Cochez au moins une personne."); return; }
+  if (!permanent.length && !staffOrder.length) { showToast("Cochez au moins une personne."); return; }
   if (!siteId) { showToast("Choisissez un maquis."); return; }
   const days = planningDatesBetween(bounds.start, bounds.end);
   if (!days.length) { showToast("Période Du / Au invalide."); return; }
   if (days.length > 62) { showToast("Maximum 62 jours par génération."); return; }
-  if (teamSize > staffOrder.length) { showToast("Trop de personnes en service par jour."); return; }
+  if (staffOrder.length && teamSize > staffOrder.length) { showToast("Trop de personnes en service par jour pour la rotation."); return; }
   if (days.length <= 7) {
     const goShort = window.confirm(
       `La période Du/Au ne couvre que ${days.length} jour(s) (${formatDateDdMmYyyy(bounds.start)} — ${formatDateDdMmYyyy(bounds.end)}).\n\n`
@@ -4275,6 +4369,7 @@ async function generatePlanningRotationFromForm() {
     startIso: bounds.start,
     endIso: bounds.end,
     staffOrder,
+    permanentUsernames: permanent,
     workDays,
     teamSize,
     startTime,
@@ -4283,14 +4378,17 @@ async function generatePlanningRotationFromForm() {
     note: "Rotation auto",
   });
   const names = staffOrder.map(staffDisplayName).join(", ");
+  const permanentNames = permanent.map(staffDisplayName).join(", ");
   const msg = `Générer ${generated.length} créneau(x) sur ${days.length} jour(s) ?\n\n`
     + `Période Du/Au : ${formatDateDdMmYyyy(bounds.start)} — ${formatDateDdMmYyyy(bounds.end)}\n`
-    + `Rotation : ${names}\n${workDays} jour(s) d'affilée · ${teamSize} en service / jour · ${startTime}–${endTime}`
+    + (permanentNames ? `Permanents (tous les jours) : ${permanentNames}\n` : "")
+    + (names ? `En rotation : ${names}\n${workDays} jour(s) d'affilée · ${teamSize} en service / jour · ` : "")
+    + `${startTime}–${endTime}`
     + (replace ? "\n\nLes créneaux existants sur cette période pour ce maquis seront supprimés." : "");
   if (!window.confirm(msg)) return;
 
-  await refreshWorkShiftsFromServer();
-  let rows = [...workShiftsForSite(siteId)];
+  await refreshWorkShiftsFromServer({ replaceSite: true });
+  let rows = withoutUnknownStaffShifts(workShiftsForSite(siteId), siteId);
   if (replace) {
     rows = rows.filter((s) => {
       const d = String(s.date || "").slice(0, 10);
@@ -4301,7 +4399,12 @@ async function generatePlanningRotationFromForm() {
   const prevWorkShifts = workShiftsAll();
   try {
     await persistWorkShiftsPatch(rows, { snapshot: true, skipRefresh: true, nextId: state.nextId });
-    recordStaffAudit("create", "planning", `Rotation ${bounds.start} → ${bounds.end}`, `${staffOrder.join(", ")} · ${workDays}j/${teamSize} srv`);
+    recordStaffAudit(
+      "create",
+      "planning",
+      `Rotation ${bounds.start} → ${bounds.end}`,
+      `permanents ${permanent.join(", ") || "—"} · rotation ${staffOrder.join(", ") || "—"} · ${workDays}j/${teamSize} srv`,
+    );
     renderPlanningTeam();
     renderPlanningMine();
     showToast(`${generated.length} créneaux générés.`);
@@ -4499,7 +4602,8 @@ function populateWorkShiftUserSelect() {
   sel.innerHTML = staff.length
     ? staff.map((u) => {
       const label = staffDisplayName(u.username);
-      return `<option value="${escapeHtml(u.username)}">${escapeHtml(label)} (${escapeHtml(u.username)})</option>`;
+      const kind = u.planningPermanent ? " · permanent" : "";
+      return `<option value="${escapeHtml(u.username)}">${escapeHtml(label)} (${escapeHtml(u.username)})${kind}</option>`;
     }).join("")
     : `<option value="">— Aucune personne sur ce maquis —</option>`;
   if (staff.some((u) => u.username === prev)) sel.value = prev;
@@ -4646,7 +4750,13 @@ function lsRestoreWorkShifts() {
     if (!raw) return;
     const list = JSON.parse(raw);
     if (!Array.isArray(list) || !list.length) return;
-    state.workShifts = applyWorkShiftsFromServerForSite(list, siteId, workShiftsAll());
+    const kept = withoutUnknownStaffShifts(list, siteId);
+    if (!kept.length) {
+      localStorage.removeItem(key);
+      localStorage.removeItem(`${key}_nextId`);
+      return;
+    }
+    state.workShifts = applyWorkShiftsFromServerForSite(kept, siteId, workShiftsAll());
     if (!state.nextId) state.nextId = {};
     const nextRaw = localStorage.getItem(`${key}_nextId`);
     if (nextRaw) {
@@ -4684,6 +4794,31 @@ function applyWorkShiftsAfterSave(sentRows, { snapshot = false } = {}) {
   state.workShifts = mergeWorkShiftsFromServer(sent, workShiftsAll());
   reconcileWorkShiftsAfterPatch(sent);
   lsSaveWorkShifts();
+}
+
+function schedulableUsernamesForSite(siteId) {
+  const sid = String(siteId || "").trim();
+  return new Set(
+    (state?.auth?.users || [])
+      .filter((u) => {
+        const role = String(u.role || "").trim().toLowerCase();
+        if (role !== "serveuse" && role !== "manager") return false;
+        return (u.allowedSiteIds || []).some((x) => String(x) === sid);
+      })
+      .map((u) => String(u.username || "").trim().toLowerCase())
+      .filter(Boolean),
+  );
+}
+
+/** Retire les créneaux d'une personne qui n'est plus sur le maquis. */
+function withoutUnknownStaffShifts(rows, siteId) {
+  const sid = String(siteId || currentSiteId() || "").trim();
+  const staff = schedulableUsernamesForSite(sid);
+  return (rows || []).filter((row) => {
+    if (!workShiftBelongsToSite({ ...row, siteId: row?.siteId || sid }, sid)) return true;
+    const username = String(row?.username || "").trim().toLowerCase();
+    return Boolean(username) && staff.has(username);
+  });
 }
 
 /** Vérifie les créneaux du maquis ciblé uniquement (pas les autres sites fusionnés en mémoire). */
@@ -4760,7 +4895,10 @@ async function persistWorkShiftsPatch(siteScopedRows, {
 } = {}) {
   if (!skipRefresh) await refreshWorkShiftsFromServer({ replaceSite: true });
   const siteId = String(patchExtra.activeSiteId ?? state.activeSiteId ?? currentSiteId() ?? "");
-  const scoped = (siteScopedRows || []).map((r) => ({ ...r, siteId: String(r.siteId || siteId) }));
+  const scoped = withoutUnknownStaffShifts(
+    (siteScopedRows || []).map((r) => ({ ...r, siteId: String(r.siteId || siteId) })),
+    siteId,
+  );
   validateWorkShiftsBeforeSend(scoped, siteId);
   const sent = buildWorkShiftsPutPayload(scoped, siteId);
   const prev = workShiftsAll();
@@ -6051,6 +6189,7 @@ function applyRoleVisibility() {
   document.querySelectorAll(".manager-only").forEach((node) => {
     node.classList.toggle("hidden-by-role", !canManage());
   });
+  document.getElementById("email-cloture-params-card")?.classList.toggle("hidden-by-role", !canManage());
   document.querySelectorAll(".superadmin-only").forEach((node) => {
     node.classList.toggle("hidden-by-role", !canSuperAdmin());
   });
@@ -9100,16 +9239,26 @@ function renderDailyStockCheck() {
     const theoretical = pdjExpectedStockTheoretical(stockAtOpen, entreesToday, sortiesToday, pertesToday);
     const seedCi = seedFromClose ? (seedFromClose.items || []).find((ci) => Number(ci.id) === Number(item.id)) : null;
     const idn = Number(item.id);
-    let frigoVal = seedCi != null ? Math.max(0, Number(seedCi.frigo) || 0) : stockFrigo(item);
-    let reserveVal = seedCi != null ? Math.max(0, Number(seedCi.reserve) || 0) : stockReserve(item);
-    if (domFrigo.has(idn)) frigoVal = Math.max(0, Number(domFrigo.get(idn)) || 0);
-    if (domReserve.has(idn)) reserveVal = Math.max(0, Number(domReserve.get(idn)) || 0);
+    let frigoVal = stockFrigo(item);
+    let reserveVal = stockReserve(item);
+    const seedPhys = seedCi != null ? (Number(seedCi.frigo) || 0) + (Number(seedCi.reserve) || 0) : 0;
+    if (seedCi != null && seedPhys > 0) {
+      frigoVal = Math.max(0, Number(seedCi.frigo) || 0);
+      reserveVal = Math.max(0, Number(seedCi.reserve) || 0);
+    }
+    const prevFrigoEl = prevStockBox?.querySelector(`[data-check-frigo="${item.id}"]`);
+    const prevReserveEl = prevStockBox?.querySelector(`[data-check-reserve="${item.id}"]`);
+    const prevSnap = String(prevFrigoEl?.dataset.checkSnapshot || "").split("|");
+    const userEditedFrigo = prevSnap.length >= 5 && domFrigo.has(idn) && Number(domFrigo.get(idn)) !== Number(prevSnap[3]);
+    const userEditedReserve = prevSnap.length >= 5 && domReserve.has(idn) && Number(domReserve.get(idn)) !== Number(prevSnap[4]);
+    if (userEditedFrigo) frigoVal = Math.max(0, Number(domFrigo.get(idn)) || 0);
+    if (userEditedReserve) reserveVal = Math.max(0, Number(domReserve.get(idn)) || 0);
     const gap = (frigoVal + reserveVal) - theoretical;
     // Empreinte du théorique au moment du rendu : si entrées/sorties/pertes changent
     // (ex. réception appliquée pendant que ce formulaire est ouvert) avant la validation,
     // closeAccountingDay() le détecte et bloque plutôt que de silencieusement absorber
     // l'écart dans un "gap" jamais tracé comme perte (cf. bug récurrent stock/réceptions).
-    const checkSnapshot = `${entreesToday}|${sortiesToday}|${pertesToday}`;
+    const checkSnapshot = `${entreesToday}|${sortiesToday}|${pertesToday}|${stockFrigo(item)}|${stockReserve(item)}`;
     const frigoCell = gerantView
       ? `<td style="text-align:right">${fmt(stockFrigo(item))}</td>`
       : `<td><input class="stock-check-input" type="number" min="0" data-check-frigo="${item.id}" data-check-snapshot="${checkSnapshot}" value="${frigoVal}"></td>`;
@@ -14299,6 +14448,7 @@ async function applyArticleCorrection(factureNum, originalVentes) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 function loadParamsForm() {
+  if (typeof canAnyAdmin === "function" && canAnyAdmin()) loadLicenseStatusCard().catch(() => {});
   const site = currentSite();
   document.getElementById("p-nom").value = site?.nom || "";
   document.getElementById("p-ville").value = site?.ville || "";
@@ -14317,8 +14467,20 @@ function loadParamsForm() {
   if (pEmailDailyEnabled) pEmailDailyEnabled.checked = Boolean(site?.emailDailyReportEnabled);
   const pEmailDailyAddresses = document.getElementById("p-email-daily-addresses");
   if (pEmailDailyAddresses) pEmailDailyAddresses.value = site?.emailDailyReportAddresses || "";
+  const modeRaw = String(site?.emailDailyReportMode || "cloture").trim().toLowerCase();
+  const mode = ["cloture", "heure", "plage"].includes(modeRaw) ? modeRaw : "cloture";
+  const modeCloture = document.getElementById("p-email-mode-cloture");
+  const modeHeure = document.getElementById("p-email-mode-heure");
+  const modePlage = document.getElementById("p-email-mode-plage");
+  if (modeCloture) modeCloture.checked = mode === "cloture";
+  if (modeHeure) modeHeure.checked = mode === "heure";
+  if (modePlage) modePlage.checked = mode === "plage";
   const pEmailDailyTime = document.getElementById("p-email-daily-time");
   if (pEmailDailyTime) pEmailDailyTime.value = site?.emailDailyReportTime || "10:00";
+  const pEmailStart = document.getElementById("p-email-daily-time-start");
+  if (pEmailStart) pEmailStart.value = site?.emailDailyReportTimeStart || "09:00";
+  const pEmailEnd = document.getElementById("p-email-daily-time-end");
+  if (pEmailEnd) pEmailEnd.value = site?.emailDailyReportTimeEnd || "11:00";
   syncEmailDailyReportUi();
   // Préserver l'état UI si le site côté serveur n'a pas encore de champ `waEvents`
   const pWaEvCommande = document.getElementById("p-wa-ev-commande");
@@ -15399,6 +15561,39 @@ const STATE_PUT_ROW_KEYS = [
  * Corps PUT : uniquement les clés présentes dans `overrides` (+ activeSiteId).
  * Si `overrides` est vide → sauvegarde complète (comportement historique de persistState()).
  */
+const STOCK_QTY_FIELDS = ["init", "entrees", "sorties", "frigo", "reserve"];
+const stockQtyBase = new Map();
+
+function stockRowKey(item) {
+  return `${item?.siteId ?? ""}|${item?.id}`;
+}
+
+function stockQtySnapshot(item) {
+  const snap = {};
+  STOCK_QTY_FIELDS.forEach((key) => {
+    snap[key] = Math.max(0, Math.round(Number(item?.[key]) || 0));
+  });
+  return snap;
+}
+
+/** Mémorise les quantités telles que le serveur les a envoyées (base du prochain delta). */
+function rememberStockQtyBase(rows) {
+  if (!Array.isArray(rows)) return;
+  rows.forEach((item) => {
+    if (!item || item.id == null || item._deleted) return;
+    stockQtyBase.set(stockRowKey(item), stockQtySnapshot(item));
+  });
+}
+
+function withStockQtyBase(rows) {
+  return (rows || []).map((item) => {
+    if (!item || typeof item !== "object" || item._deleted || item._stockQtyAbsolute) return item;
+    const base = stockQtyBase.get(stockRowKey(item));
+    if (!base) return item;
+    return { ...item, _stockBase: { ...base } };
+  });
+}
+
 function buildStatePutBody(overrides = {}) {
   const o = overrides && typeof overrides === "object" ? overrides : {};
   const explicit = Object.keys(o);
@@ -15431,6 +15626,7 @@ function buildStatePutBody(overrides = {}) {
     TOMBSTONE_KEYS.forEach((key) => {
       if (Object.prototype.hasOwnProperty.call(body, key)) body[key] = applyPendingTombstones(key, body[key]);
     });
+    if (Array.isArray(body.stock)) body.stock = withStockQtyBase(body.stock);
     return body;
   }
 
@@ -15450,6 +15646,7 @@ function buildStatePutBody(overrides = {}) {
   TOMBSTONE_KEYS.forEach((key) => {
     if (Object.prototype.hasOwnProperty.call(body, key)) body[key] = applyPendingTombstones(key, body[key]);
   });
+  if (Array.isArray(body.stock)) body.stock = withStockQtyBase(body.stock);
   return body;
 }
 
@@ -15501,6 +15698,7 @@ function mergeStateFromServerResponse(incoming, previous, patchedKeys = null) {
       arr = [...seen.values()];
     }
     out[key] = arr;
+    if (key === "stock") rememberStockQtyBase(arr);
   };
 
   STATE_PUT_ROW_KEYS.forEach(applyListKey);
@@ -15561,6 +15759,7 @@ async function purgeMaquisDataViaStatePut(siteId, keepStockCatalog) {
         c.sorties = 0;
         c.frigo = 0;
         c.reserve = 0;
+        c._stockQtyAbsolute = true;
         delete c.lastReapproAt;
         delete c.lastReapproBy;
         return c;
@@ -16508,7 +16707,7 @@ function recomputePurchaseLine(idx) {
 function openPurchaseForm() {
   purchaseDraftLines = [];
   document.getElementById("purchase-form")?.classList.remove("hidden");
-  document.getElementById("purchase-date").value = today();
+  document.getElementById("purchase-date").value = pdjCalendarDate() || workingDate() || today();
   document.getElementById("purchase-feedback").textContent = "";
   populateSupplierList();
   syncSingleBreweryUi();
@@ -16641,7 +16840,7 @@ async function savePurchaseOrder() {
     return;
   }
   const supplier = getPurchaseSupplierDisplayName();
-  const date = document.getElementById("purchase-date").value || today();
+  const date = document.getElementById("purchase-date").value || pdjCalendarDate() || workingDate() || today();
   const pay = document.getElementById("purchase-pay").value || "Especes";
   const total = selectedLines.reduce((sum, l) => sum + (Number(l.amount) || 0), 0);
   if (!state.nextId) state.nextId = {};
@@ -16687,9 +16886,11 @@ async function savePurchaseOrder() {
   renderPurchaseOrders();
   refreshCreanciersIfVisible();
   const toastMsg = autoCreatedCasiers > 0
-    ? `Commande fournisseur enregistrée. (${autoCreatedCasiers} casier(s) vide(s) créé(s) automatiquement)`
-    : "Commande fournisseur enregistrée.";
+    ? `Commande #${po.id} en attente (${autoCreatedCasiers} casier(s) vide(s) auto). Cliquez « Réceptionner » pour entrer en stock.`
+    : `Commande #${po.id} enregistrée (En attente). Cliquez « Réceptionner » pour ajouter au stock.`;
   showToast(toastMsg);
+  const listEl = document.getElementById("purchase-list");
+  if (listEl) listEl.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
 function recalculatePurchaseOrderTotal(po) {
@@ -18273,6 +18474,7 @@ function renderStockPromotions(promotions = []) {
           <input class="promo-stock-restant" type="number" min="0" step="0.01" value="${p.stockPromoRestant != null ? escapeHtml(String(p.stockPromoRestant)) : ""}" placeholder="ex: 5">
         </div>
         ${p.stockPromoRestant != null && p.stockPromoRestant <= 0 ? `<p class="form-hint" style="color:var(--danger,#e53e3e);font-weight:600;">⚠ Stock promo épuisé — prix catalogue actif automatiquement.</p>` : ""}
+        ${p.dateDebut && p.dateDebut <= today() && !p.dateFin && p.stockPromoRestant == null ? `<p class="form-hint" style="color:var(--danger,#e53e3e);font-weight:600;">⚠ Promotion en cours sans date de fin : ses prix remplacent le tarif catalogue ci-dessus. Renseignez une date de fin ou retirez-la pour revenir au prix catalogue.</p>` : ""}
         <p class="form-hint">Tarifs promo (mêmes formats que le catalogue)</p>
         <div class="sale-formats-list">${formatRows}</div>
         <button type="button" class="mini-btn stock-promo-remove" data-remove-promo="${pid}">Retirer cette promotion</button>
@@ -18594,6 +18796,8 @@ async function saveStock() {
         `Article modifie : ${articleName}`,
         `${header}\n${changes.length ? changes.join("\n") : "Aucun changement detecte."}`,
       );
+      const qtyEdited = before.frigo !== item.frigo || before.reserve !== item.reserve || before.init !== item.init;
+      if (qtyEdited) item._stockQtyAbsolute = true;
     }
   } else {
     const newItem = { id: state.nextId.stock++, siteId: currentSiteId(), entrees: 0, sorties: 0, createdAt: new Date().toISOString(), createdBy: sessionUser || "-", ...fields };
@@ -18626,6 +18830,8 @@ async function saveStock() {
     state.staffAuditLog = (state.staffAuditLog || []).slice(0, -1);
     throw err;
   } finally {
+    const edited = editId ? state.stock.find((i) => i.id === Number(editId)) : null;
+    if (edited) delete edited._stockQtyAbsolute;
     if (saveBtn) {
       saveBtn.disabled = false;
       saveBtn.innerHTML = prevBtnHtml;
@@ -18638,6 +18844,15 @@ async function saveStock() {
   if (currentPage === "home") renderDashboard();
   renderStock();
   if (currentPage === "stock" && stockSubTab === "casiers") renderCasiers();
+  const overridingPromo = activePromotion(fields, today());
+  if (overridingPromo) {
+    const fin = overridingPromo.dateFin ? `jusqu'au ${formatDateDdMmYyyy(overridingPromo.dateFin)}` : "sans date de fin";
+    showToast(
+      `"${articleName}" enregistré, mais la promotion "${overridingPromo.libelle}" (${fin}) remplace le tarif catalogue. Terminez-la pour appliquer le nouveau prix.`,
+      7000,
+    );
+    return;
+  }
   showToast(editId ? `"${articleName}" mis a jour.` : "Article catalogue ajoute.");
 }
 
@@ -19494,12 +19709,14 @@ async function closeAccountingDay() {
   const existingCloseCheck = stockCheckForSiteDate(dStr, currentSiteId());
   const checkedItems = refreshedItems.map((item) => {
     const usesCatalogStock = isFinDeService || isGerantRole();
-    const frigo = usesCatalogStock
+    const frigoEl = document.querySelector(`[data-check-frigo="${item.id}"]`);
+    const reserveEl = document.querySelector(`[data-check-reserve="${item.id}"]`);
+    const frigo = usesCatalogStock || !frigoEl || String(frigoEl.value).trim() === ""
       ? Math.max(0, stockFrigo(item))
-      : Math.max(0, Number(document.querySelector(`[data-check-frigo="${item.id}"]`)?.value) || 0);
-    const reserve = usesCatalogStock
+      : Math.max(0, Number(frigoEl.value) || 0);
+    const reserve = usesCatalogStock || !reserveEl || String(reserveEl.value).trim() === ""
       ? Math.max(0, stockReserve(item))
-      : Math.max(0, Number(document.querySelector(`[data-check-reserve="${item.id}"]`)?.value) || 0);
+      : Math.max(0, Number(reserveEl.value) || 0);
     const existingCloseItem = existingCloseCheck ? (existingCloseCheck.items || []).find((ci) => Number(ci.id) === Number(item.id)) : null;
     const stockAtOpen = stockOpeningFromDayBook(item, dayBook)
       ?? existingCloseItem?.stockAvant
@@ -19536,17 +19753,16 @@ async function closeAccountingDay() {
     const frigoInput = document.querySelector(`[data-check-frigo="${checked.id}"]`);
     const reserveInput = document.querySelector(`[data-check-reserve="${checked.id}"]`);
     const snap = frigoInput?.dataset.checkSnapshot;
-    if (snap == null) return;
-    const freshSnap = `${checked.entreesToday}|${checked.sortiesToday}|${checked.pertesToday}`;
+    const stockItem = state.stock.find((s) => Number(s.id) === Number(checked.id));
+    const freshSnap = `${checked.entreesToday}|${checked.sortiesToday}|${checked.pertesToday}|${stockFrigo(stockItem)}|${stockReserve(stockItem)}`;
     if (snap === freshSnap) return;
     staleArticles.push(checked.article);
-    const item = state.stock.find((s) => s.id === checked.id);
-    if (item && frigoInput) {
-      frigoInput.value = Math.max(0, stockFrigo(item));
+    if (stockItem && frigoInput) {
+      frigoInput.value = String(Math.max(0, stockFrigo(stockItem)));
       frigoInput.dataset.checkSnapshot = freshSnap;
     }
-    if (item && reserveInput) {
-      reserveInput.value = Math.max(0, stockReserve(item));
+    if (stockItem && reserveInput) {
+      reserveInput.value = String(Math.max(0, stockReserve(stockItem)));
       reserveInput.dataset.checkSnapshot = freshSnap;
     }
   });
@@ -19779,10 +19995,66 @@ async function testWhatsappNotification() {
   }
 }
 
+
+async function loadLicenseStatusCard() {
+  const el = document.getElementById("license-status-body");
+  if (!el) return;
+  try {
+    const info = await apiRequest(API.license, { method: "GET" });
+    const state = String(info?.state || "?");
+    const required = Boolean(info?.required);
+    const scope = String(info?.scope || "server");
+    const lines = [];
+    if (scope === "account") {
+      const color = state === "ok" ? "#2e7d32" : state === "grace" ? "#e65100" : "#c62828";
+      lines.push(`<p style="margin:0 0 8px"><strong style="color:${color}">Licence de votre compte</strong> — ${escapeHtml(info?.message || "")}</p>`);
+      lines.push(`<div>État : <strong style="color:${color}">${escapeHtml(state)}</strong></div>`);
+      if (info?.customer) lines.push(`<div>Client : <strong>${escapeHtml(info.customer)}</strong></div>`);
+      if (info?.expires) lines.push(`<div>Expiration : <strong>${escapeHtml(info.expires)}</strong></div>`);
+      else lines.push("<div>Expiration : <strong>perpétuelle</strong></div>");
+      if (info?.sitesMax != null) lines.push(`<div>Maquis : <strong>${escapeHtml(String(info.sitesUsed ?? "?"))} / ${escapeHtml(String(info.sitesMax))}</strong></div>`);
+      if (info?.licenseId) lines.push(`<div class="muted" style="margin-top:6px;font-size:0.82rem">ID licence : ${escapeHtml(info.licenseId)}</div>`);
+      if (info?.deploymentId) lines.push(`<div class="muted" style="font-size:0.82rem">Déploiement : ${escapeHtml(info.deploymentId)}</div>`);
+    } else if (!required || state === "disabled") {
+      lines.push("<strong>Compte éditeur / plateforme</strong> — aucune licence client liée à ce compte. Les licences des clients (portail) s’affichent uniquement sur leurs propres logins.");
+    } else {
+      const color = state === "ok" ? "#2e7d32" : state === "grace" ? "#e65100" : "#c62828";
+      lines.push(`<p style="margin:0 0 8px"><strong style="color:${color}">État : ${escapeHtml(state)}</strong> — ${escapeHtml(info?.message || "")}</p>`);
+      if (info?.customer) lines.push(`<div>Client : <strong>${escapeHtml(info.customer)}</strong></div>`);
+      if (info?.expires) lines.push(`<div>Expiration : <strong>${escapeHtml(info.expires)}</strong></div>`);
+      else if (required && state === "ok") lines.push("<div>Expiration : <strong>perpétuelle</strong></div>");
+      if (info?.sitesMax != null) lines.push(`<div>Maquis : <strong>${escapeHtml(String(info.sitesUsed ?? "?"))} / ${escapeHtml(String(info.sitesMax))}</strong></div>`);
+      if (info?.licenseId) lines.push(`<div class="muted" style="margin-top:6px;font-size:0.82rem">ID licence : ${escapeHtml(info.licenseId)}</div>`);
+      if (info?.deploymentId) lines.push(`<div class="muted" style="font-size:0.82rem">Déploiement : ${escapeHtml(info.deploymentId)}</div>`);
+      if (info?.integrator) lines.push(`<div class="muted" style="font-size:0.82rem">Intégrateur : ${escapeHtml(info.integrator)}</div>`);
+    }
+    el.innerHTML = lines.join("");
+  } catch (err) {
+    el.textContent = err?.message || "Impossible de charger le statut licence.";
+  }
+}
+
+function emailDailyReportModeFromUi() {
+  const checked = document.querySelector('input[name="p-email-daily-mode"]:checked');
+  const mode = String(checked?.value || "cloture").trim().toLowerCase();
+  return ["cloture", "heure", "plage"].includes(mode) ? mode : "cloture";
+}
+
 function syncEmailDailyReportUi() {
   const enabled = document.getElementById("p-email-daily-enabled")?.checked;
   const wrap = document.getElementById("p-email-daily-wrap");
   if (wrap) wrap.classList.toggle("hidden", !enabled);
+  const mode = emailDailyReportModeFromUi();
+  const heureWrap = document.getElementById("p-email-mode-heure-wrap");
+  const plageWrap = document.getElementById("p-email-mode-plage-wrap");
+  if (heureWrap) {
+    heureWrap.classList.toggle("hidden", !enabled || mode !== "heure");
+    heureWrap.style.display = (!enabled || mode !== "heure") ? "none" : "flex";
+  }
+  if (plageWrap) {
+    plageWrap.classList.toggle("hidden", !enabled || mode !== "plage");
+    plageWrap.style.display = (!enabled || mode !== "plage") ? "none" : "flex";
+  }
 }
 
 async function testEmailNotification() {
@@ -19843,7 +20115,10 @@ async function saveParams() {
     ].filter(Boolean),
     emailDailyReportEnabled: Boolean(document.getElementById("p-email-daily-enabled")?.checked),
     emailDailyReportAddresses: (document.getElementById("p-email-daily-addresses")?.value || "").trim(),
+    emailDailyReportMode: emailDailyReportModeFromUi(),
     emailDailyReportTime: String(document.getElementById("p-email-daily-time")?.value || "10:00").slice(0, 5),
+    emailDailyReportTimeStart: String(document.getElementById("p-email-daily-time-start")?.value || "09:00").slice(0, 5),
+    emailDailyReportTimeEnd: String(document.getElementById("p-email-daily-time-end")?.value || "11:00").slice(0, 5),
     singleBreweryOnly,
     singleBreweryName: singleBreweryOnly ? singleBreweryName : "",
     stockAlertInclusiveSeuil: Boolean(document.getElementById("p-stock-alert-inclusive-seuil")?.checked),
@@ -19878,6 +20153,7 @@ async function restoreFromJson() {
   }
   try {
     state = await apiRequest(API.restoreFromJson, { method: "POST", body: JSON.stringify({}) });
+    rememberStockQtyBase(state?.stock);
     renderTopbar();
     renderSiteSwitcher();
     renderHero();
@@ -19917,6 +20193,7 @@ async function refreshRestoreBackupUi() {
       /** Repli : superadmin reçoit <code>adminBackups</code> dans l'état complet. Param anti-cache pour éviter un 304 sans corps. */
       const stateUrl = `${API.state}?_=${Date.now()}`;
       state = await apiRequest(stateUrl, { cache: "no-store" });
+      rememberStockQtyBase(state?.stock);
       data = state.adminBackups;
       if (data) fallbackFromState = true;
     } catch (_) {
@@ -20003,6 +20280,7 @@ async function restoreFullFromBackup() {
   }
   try {
     state = await apiRequest(API.restoreFromBackup, { method: "POST", body: JSON.stringify({ backupFile }) });
+    rememberStockQtyBase(state?.stock);
     allowedSiteIds = state.allowedSiteIds || allowedSiteIds;
     globalSuperadmin = state.globalSuperadmin;
     await bootstrapAuthenticatedApp({ skipCasierLsRestore: true });
@@ -20195,6 +20473,7 @@ async function importStockExcel(file) {
 
         if (existing) {
           Object.assign(existing, fields, physicalPatch);
+          if (Object.keys(physicalPatch).length) existing._stockQtyAbsolute = true;
           updated++;
         } else {
           state.stock.push({
@@ -20212,6 +20491,9 @@ async function importStockExcel(file) {
         }
       }
       await persistStatePatch({ stock: state.stock, nextId: state.nextId });
+      state.stock.forEach((item) => {
+        if (item && item._stockQtyAbsolute) delete item._stockQtyAbsolute;
+      });
       renderStock();
       showToast(`Import termine : ${created} ajout(s), ${updated} mise(s) a jour.${skipped ? ` ${skipped} ligne(s) ignoree(s).` : ""}`);
     } catch (err) {
@@ -23227,6 +23509,7 @@ async function enable2FA() {
   try {
     await apiRequest(API.twoFaEnable, { method: "POST", body: JSON.stringify({ username, code }) });
     state = await apiRequest(API.state);
+    rememberStockQtyBase(state?.stock);
     closeModal("modal-2fa");
     renderUsersList();
     syncUserAccountPanel();
@@ -23241,6 +23524,7 @@ async function disableTwoFactor(username) {
   try {
     await apiRequest(API.twoFaDisable, { method: "POST", body: JSON.stringify({ username }) });
     state = await apiRequest(API.state);
+    rememberStockQtyBase(state?.stock);
     renderUsersList();
     syncUserAccountPanel();
     renderHome2FAAlert();
@@ -23273,8 +23557,8 @@ function showMustChangePasswordOverlay() {
     overlay.className = "reauth-overlay";
     overlay.innerHTML = `
       <div class="reauth-dialog" style="max-width:420px">
-        <h3 class="reauth-title">Renouvellement mensuel</h3>
-        <p class="reauth-desc">Pour votre sécurité, changez votre mot de passe pour le mois en cours avant d'utiliser l'application.</p>
+        <h3 class="reauth-title">Renouvellement du mot de passe</h3>
+        <p class="reauth-desc">Pour votre sécurité, changez votre mot de passe tous les 90 jours avant d'utiliser l'application.</p>
         <div class="reauth-field">
           <label for="mcp-current">Mot de passe actuel</label>
           <input id="mcp-current" type="password" autocomplete="current-password" placeholder="••••••••">
@@ -23487,12 +23771,14 @@ async function bootstrapAuthenticatedApp(opts = {}) {
   const skipCasierLsRestore = Boolean(opts.skipCasierLsRestore);
   try {
     state = await apiRequest(API.state);
+    rememberStockQtyBase(state?.stock);
     offlineSaveState(state);
     offlinePendingClear();
   } catch (err) {
     const cached = offlineLoadState();
     if (!cached) throw err;
     state = cached;
+    rememberStockQtyBase(state?.stock);
     showToast("Mode hors ligne — données du dernier accès chargées.");
     updateOfflineBanner();
   }
@@ -24218,7 +24504,11 @@ document.getElementById("fab-btn").addEventListener("click", () => {
   document.getElementById("save-params-btn").addEventListener("click", () => saveParams().catch(handleApiError));
   document.getElementById("wa-test-btn")?.addEventListener("click", () => testWhatsappNotification().catch(handleApiError));
   document.getElementById("p-email-daily-enabled")?.addEventListener("change", syncEmailDailyReportUi);
+  document.querySelectorAll('input[name="p-email-daily-mode"]').forEach((el) => {
+    el.addEventListener("change", syncEmailDailyReportUi);
+  });
   document.getElementById("email-test-btn")?.addEventListener("click", () => testEmailNotification().catch(handleApiError));
+  document.getElementById("save-email-params-btn")?.addEventListener("click", () => saveParams().catch(handleApiError));
   document.getElementById("save-user-profile-btn")?.addEventListener("click", () => saveMyUserProfile().catch(handleApiError));
   document.getElementById("print-sales-history-btn").addEventListener("click", printSalesHistory);
   document.getElementById("print-srv-hist-btn")?.addEventListener("click", printServeuseSalesHistory);
@@ -24402,6 +24692,7 @@ document.getElementById("fab-btn").addEventListener("click", () => {
     if (!reauthToken) return;
     try {
       state = await apiRequest(API.reset, { method: "POST", body: JSON.stringify({ reauthToken }) });
+      rememberStockQtyBase(state?.stock);
       activeOrderId = null;
       await bootstrapAuthenticatedApp({ skipCasierLsRestore: true });
       lsSaveCasiers();

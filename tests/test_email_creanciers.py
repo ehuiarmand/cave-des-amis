@@ -86,6 +86,8 @@ class TestCreditClientsEmail(unittest.TestCase):
             stock_checks=[],
             credit_recoveries=[],
         )
+        self.assertIn("Date comptable : 16/09/2026", body)
+        self.assertIn("Envoi du rapport :", body)
         self.assertIn("Crédits clients (reste à payer)", body)
         self.assertIn("Total dû : 28 602 FCFA", body)
         self.assertIn("• KOFFI · depuis 05/09/2026 · 28 602 FCFA", body)
