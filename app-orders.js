@@ -15357,7 +15357,12 @@ async function applySuperadminAccountingJournalDayShift(deltaDays, siteIdFilter 
     scopeLabel,
   );
 
+  // `ventes` en upsert delta (jamais en remplacement total) : au login l'etat ne contient
+  // que la fenetre chaude (HISTORY_HOT_DAYS), donc un PUT `ventes` non-delta ferait supprimer
+  // cote serveur toutes les ventes plus anciennes (merge_ventes_scoped remplace tout le
+  // perimetre). Le decalage ne supprime aucune vente : un upsert par id est correct et sur.
   await persistState({
+    _putDelta: { ventes: true },
     ventes: state.ventes,
     commandes: state.commandes,
     stockChecks: state.stockChecks,
