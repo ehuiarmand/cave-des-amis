@@ -15357,7 +15357,12 @@ async function applySuperadminAccountingJournalDayShift(deltaDays, siteIdFilter 
     scopeLabel,
   );
 
+  // `ventes` en delta : avec l'historique hot/cold, state.ventes ne contient que la
+  // fenêtre chaude. Un envoi non-delta déclencherait merge_ventes_scoped (remplacement
+  // total du périmètre) et supprimerait côté serveur toutes les ventes hors fenêtre
+  // (perte de données, surtout en stockage JSON/SQLite sans archive durable).
   await persistState({
+    _putDelta: { ventes: true },
     ventes: state.ventes,
     commandes: state.commandes,
     stockChecks: state.stockChecks,
