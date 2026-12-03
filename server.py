@@ -2358,30 +2358,6 @@ def dedupe_commandes_list(
     return [o for o in list_unique if int(o["id"]) not in drop]
 
 
-def merge_ventes_scoped(
-    current: list[Any],
-    incoming: list[Any],
-    allowed: set[str],
-    site_ids: list[str],
-) -> list[dict[str, Any]]:
-    """Remplace les ventes du perimetre autorise : absentes du payload = retirees
-    (suppression de facture en correction). Le client envoie toujours son etat
-    complet de ventes pour son perimetre, donc un remplacement total (et non un
-    upsert delta-safe) est sur et necessaire pour que les suppressions persistent."""
-    current_list = [r for r in (current or []) if isinstance(r, dict) and r.get("id") is not None]
-    incoming_list = [r for r in (incoming or []) if isinstance(r, dict) and r.get("id") is not None]
-
-    def in_allowed_scope(row: dict[str, Any]) -> bool:
-        """Vrai si le site effectif de la ligne fait partie des maquis autorisés."""
-        es = row_effective_site_id(row, site_ids, allowed)
-        return es is not None and es in allowed
-
-    incoming_for_scope = [r for r in incoming_list if in_allowed_scope(r)]
-    kept = [r for r in current_list if not in_allowed_scope(r)]
-    kept.extend(incoming_for_scope)
-    return kept
-
-
 def merge_commandes_scoped(
     current: list[Any],
     incoming: list[Any],
@@ -5016,15 +4992,16 @@ CREATE TABLE IF NOT EXISTS casier_mouvements_archive (row_id BIGSERIAL PRIMARY K
                             set(sid_list),
                             sid_list,
                         )
-                    elif _key == "ventes" and put_delta.get("ventes"):
-                        current[_key] = merge_scoped_rows(
-                            current.get(_key, []),
-                            payload[_key],
-                            set(sid_list),
-                            sid_list,
-                        )
                     elif _key == "ventes":
-                        current[_key] = merge_ventes_scoped(
+                        # Toujours fusionner par id (jamais d'ecrasement complet du perimetre),
+                        # meme sans _putDelta : depuis le bootstrap « fenetre chaude »
+                        # (cf. filter_hot_history_rows), le client ne detient plus tout
+                        # l'historique des ventes. Un remplacement total du perimetre
+                        # effacerait silencieusement toutes les ventes hors des
+                        # HISTORY_HOT_DAYS derniers jours (perte de donnees sur data.json /
+                        # SQLite). La suppression d'une facture passe par un tombstone
+                        # {"id":X,"_deleted":true} (cf. merge_scoped_rows), comme pour le stock.
+                        current[_key] = merge_scoped_rows(
                             current.get(_key, []),
                             payload[_key],
                             set(sid_list),
@@ -5245,20 +5222,15 @@ CREATE TABLE IF NOT EXISTS casier_mouvements_archive (row_id BIGSERIAL PRIMARY K
                                 sid_list,
                             )
                     elif _key == "ventes":
-                        if put_delta.get("ventes"):
-                            current[_key] = merge_scoped_rows(
-                                current.get(_key, []),
-                                payload[_key],
-                                allowed,
-                                sid_list,
-                            )
-                        else:
-                            current[_key] = merge_ventes_scoped(
-                                current.get(_key, []),
-                                payload[_key],
-                                allowed,
-                                sid_list,
-                            )
+                        # Fusion par id uniquement (cf. branche superadmin) : le bootstrap ne
+                        # renvoie que la fenetre chaude, un remplacement total du perimetre
+                        # effacerait les ventes plus anciennes. Suppression via tombstone.
+                        current[_key] = merge_scoped_rows(
+                            current.get(_key, []),
+                            payload[_key],
+                            allowed,
+                            sid_list,
+                        )
                     elif _key == "commandes":
                         if put_delta.get("commandes"):
                             current[_key] = merge_scoped_rows(
