@@ -2364,10 +2364,15 @@ def merge_ventes_scoped(
     allowed: set[str],
     site_ids: list[str],
 ) -> list[dict[str, Any]]:
-    """Remplace les ventes du perimetre autorise : absentes du payload = retirees
-    (suppression de facture en correction). Le client envoie toujours son etat
-    complet de ventes pour son perimetre, donc un remplacement total (et non un
-    upsert delta-safe) est sur et necessaire pour que les suppressions persistent."""
+    """Remplace les ventes du perimetre autorise dans la fenetre chaude : une vente du
+    perimetre presente en RAM mais absente du payload est retiree (suppression de facture
+    en correction). EXCEPTION : les ventes anterieures a la fenetre chaude (cf.
+    HISTORY_HOT_DAYS / filter_hot_history_rows) ne sont JAMAIS renvoyees au client au login,
+    donc leur absence du payload n'est pas une suppression — on les conserve. Sans cette
+    garde, un remplacement complet (ex. decalage des dates comptables) efface tout
+    l'historique > HISTORY_HOT_DAYS jours, perte irreversible en mode data.json / SQLite
+    (aucune archive durable). Pour supprimer une ancienne facture, passer par un tombstone
+    delta ({"id": X, "_deleted": true} + _putDelta)."""
     current_list = [r for r in (current or []) if isinstance(r, dict) and r.get("id") is not None]
     incoming_list = [r for r in (incoming or []) if isinstance(r, dict) and r.get("id") is not None]
 
@@ -2377,7 +2382,23 @@ def merge_ventes_scoped(
         return es is not None and es in allowed
 
     incoming_for_scope = [r for r in incoming_list if in_allowed_scope(r)]
-    kept = [r for r in current_list if not in_allowed_scope(r)]
+    incoming_ids = {str(r.get("id")) for r in incoming_for_scope}
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, HISTORY_HOT_DAYS))).strftime("%Y-%m-%d")
+
+    def is_cold_history(row: dict[str, Any]) -> bool:
+        """Vrai si la vente est anterieure a la fenetre chaude (jamais renvoyee au client)."""
+        d = _row_history_date(row)
+        return bool(d) and d < cutoff
+
+    kept: list[dict[str, Any]] = []
+    for r in current_list:
+        if not in_allowed_scope(r):
+            kept.append(r)
+            continue
+        # Conserver l'historique ancien hors fenetre chaude que le client n'a jamais recu
+        # (sauf s'il renvoie explicitement la ligne — alors la version du payload prime).
+        if is_cold_history(r) and str(r.get("id")) not in incoming_ids:
+            kept.append(r)
     kept.extend(incoming_for_scope)
     return kept
 
