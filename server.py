@@ -2363,21 +2363,45 @@ def merge_ventes_scoped(
     incoming: list[Any],
     allowed: set[str],
     site_ids: list[str],
+    hot_days: int = HISTORY_HOT_DAYS,
 ) -> list[dict[str, Any]]:
-    """Remplace les ventes du perimetre autorise : absentes du payload = retirees
-    (suppression de facture en correction). Le client envoie toujours son etat
-    complet de ventes pour son perimetre, donc un remplacement total (et non un
-    upsert delta-safe) est sur et necessaire pour que les suppressions persistent."""
+    """Remplace les ventes « chaudes » du perimetre autorise : une vente du
+    perimetre absente du payload = retiree (suppression de facture en correction).
+
+    IMPORTANT : le bootstrap (public_state) ne renvoie au client que la fenetre
+    chaude (cf. filter_hot_history_rows). Le client ne possede donc PAS les ventes
+    plus anciennes que `hot_days`. Un remplacement total les supprimerait
+    silencieusement (perte de donnees). On ne considere donc comme « supprimables »
+    que les ventes que le client avait reellement sous les yeux (fenetre chaude ou
+    sans date) ; les ventes froides absentes du payload sont conservees."""
     current_list = [r for r in (current or []) if isinstance(r, dict) and r.get("id") is not None]
     incoming_list = [r for r in (incoming or []) if isinstance(r, dict) and r.get("id") is not None]
+
+    cutoff = (
+        datetime.now(timezone.utc) - timedelta(days=max(1, int(hot_days)))
+    ).strftime("%Y-%m-%d")
 
     def in_allowed_scope(row: dict[str, Any]) -> bool:
         """Vrai si le site effectif de la ligne fait partie des maquis autorisés."""
         es = row_effective_site_id(row, site_ids, allowed)
         return es is not None and es in allowed
 
+    def is_cold(row: dict[str, Any]) -> bool:
+        """Vrai si la vente est hors fenetre chaude (donc jamais renvoyee au client)."""
+        d = _row_history_date(row)
+        return bool(d) and d < cutoff
+
     incoming_for_scope = [r for r in incoming_list if in_allowed_scope(r)]
-    kept = [r for r in current_list if not in_allowed_scope(r)]
+    incoming_ids = {str(r.get("id")) for r in incoming_for_scope}
+    kept: list[dict[str, Any]] = []
+    for r in current_list:
+        if not in_allowed_scope(r):
+            kept.append(r)
+            continue
+        # Vente froide que le client n'a pas pu voir ni renvoyer : la conserver,
+        # sauf si le payload en fournit explicitement une version (meme id).
+        if is_cold(r) and str(r.get("id")) not in incoming_ids:
+            kept.append(r)
     kept.extend(incoming_for_scope)
     return kept
 
