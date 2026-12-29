@@ -20800,12 +20800,199 @@ function syncWhatsappShareLink() {
   return true;
 }
 
-function openWhatsappShare(title, client, text) {
+let waShareSeq = 0;
+let waShareTicket = null; // { file, caption } : image prête à partager
+
+/**
+ * Ouvre l'envoi WhatsApp. `ticket` décrit l'image (en-tête, lignes, total) ; `verifyLink` renvoie
+ * { url, caption } pour le QR code, ou null s'il n'y en a pas.
+ */
+async function openWhatsappShare(title, client, text, ticket, verifyLink) {
+  const seq = ++waShareSeq;
+  const field = document.getElementById("wa-share-text");
+  const button = document.getElementById("wa-share-image");
+  const preview = document.getElementById("wa-share-preview");
+  waShareTicket = null;
   document.getElementById("wa-share-title").textContent = title;
   document.getElementById("wa-share-phone").value = loyaltyProfileByKey(debtorDisplayKey(client || ""))?.phone || "";
-  document.getElementById("wa-share-text").value = text;
+  field.value = text;
+  button.disabled = true;
+  button.textContent = "Préparation du ticket…";
+  preview.classList.add("hidden");
   syncWhatsappShareLink();
   openModal("modal-wa-share");
+  let link = null;
+  try {
+    link = await verifyLink();
+  } catch (err) {
+    console.error("Lien de verification indisponible :", err);
+  }
+  if (seq !== waShareSeq) return;
+  if (link && field.value === text) {
+    field.value = `${text}\n\n${link.caption} : ${link.url}`;
+    syncWhatsappShareLink();
+  }
+  try {
+    const { blob, hasQr } = await renderTicketImage(ticket, link);
+    if (seq !== waShareSeq) return;
+    waShareTicket = {
+      file: new File([blob], `${ticket.fileName.replace(/[^\w-]+/g, "-")}.png`, { type: "image/png" }),
+      caption: [`*${ticket.siteName}*`, ticket.heading, ticket.total, ...(link ? [`${link.caption} : ${link.url}`] : [])].join("\n"),
+    };
+    if (preview.src.startsWith("blob:")) URL.revokeObjectURL(preview.src);
+    preview.src = URL.createObjectURL(blob);
+    preview.classList.remove("hidden");
+    button.disabled = false;
+    button.textContent = hasQr ? "Envoyer le ticket avec QR code" : "Envoyer le ticket en image";
+    if (link && !hasQr) showToast("QR code indisponible : le ticket sera envoyé avec le lien.");
+  } catch (err) {
+    console.error("Image du ticket indisponible :", err);
+    if (seq === waShareSeq) button.textContent = "Ticket en image indisponible";
+  }
+}
+
+function loadTicketQr(url) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    const timer = window.setTimeout(() => resolve(null), 8000);
+    img.crossOrigin = "anonymous"; // indispensable pour exporter ensuite l'image du ticket
+    img.onload = () => { window.clearTimeout(timer); resolve(img); };
+    img.onerror = () => { window.clearTimeout(timer); resolve(null); };
+    img.src = `https://quickchart.io/qr?size=360&margin=2&text=${encodeURIComponent(url)}`;
+  });
+}
+
+function wrapCanvasText(ctx, text, maxWidth) {
+  const lines = [];
+  let line = "";
+  String(text || "").split(/\s+/).forEach((word) => {
+    const next = line ? `${line} ${word}` : word;
+    if (line && ctx.measureText(next).width > maxWidth) {
+      lines.push(line);
+      line = word;
+    } else {
+      line = next;
+    }
+  });
+  if (line) lines.push(line);
+  return lines;
+}
+
+/** Dessine le ticket (même contenu que le ticket imprimé) et renvoie { blob, hasQr }. */
+async function renderTicketImage(ticket, link) {
+  const qr = link ? await loadTicketQr(link.url) : null;
+  const width = 640;
+  const pad = 36;
+  const inner = width - 2 * pad;
+  const canvas = document.createElement("canvas");
+  const ctx = canvas.getContext("2d");
+  const ops = [];
+  let y = pad;
+  const addText = (text, { size = 24, weight = 400, align = "left", maxWidth = inner } = {}) => {
+    const font = `${weight} ${size}px Arial, Helvetica, sans-serif`;
+    ctx.font = font;
+    const x = align === "center" ? width / 2 : align === "right" ? width - pad : pad;
+    wrapCanvasText(ctx, text, maxWidth).forEach((line) => {
+      y += Math.round(size * 1.35);
+      const baseline = y - Math.round(size * 0.35);
+      ops.push(() => { ctx.font = font; ctx.textAlign = align; ctx.fillText(line, x, baseline, maxWidth); });
+    });
+  };
+  const addRule = () => {
+    y += 12;
+    const at = y;
+    ops.push(() => { ctx.setLineDash([8, 6]); ctx.beginPath(); ctx.moveTo(pad, at); ctx.lineTo(width - pad, at); ctx.stroke(); });
+    y += 10;
+  };
+  addText(ticket.siteName.toUpperCase(), { size: 34, weight: 900, align: "center" });
+  if (ticket.place) addText(ticket.place, { size: 22, align: "center" });
+  y += 10;
+  addText(ticket.heading, { size: 25, weight: 700 });
+  ticket.meta.forEach((line) => addText(line));
+  addRule();
+  ticket.lignes.forEach((line) => {
+    const top = y;
+    addText(`${line.article} x ${lineQtyLabel(line, stockItemForArticle(line.article))}`, { maxWidth: inner - 190 });
+    const bottom = y;
+    y = top;
+    addText(`${fmt(calcNet(line))} FCFA`, { align: "right", maxWidth: 180 });
+    y = Math.max(y, bottom) + 4;
+  });
+  addRule();
+  addText(ticket.total, { size: 30, weight: 900 });
+  ticket.footer.forEach((line) => addText(line));
+  if (qr) {
+    addRule();
+    const size = 320;
+    const top = y + 6;
+    ops.push(() => ctx.drawImage(qr, (width - size) / 2, top, size, size));
+    y = top + size + 4;
+    addText(link.caption, { size: 22, weight: 700, align: "center" });
+  }
+  canvas.width = width;
+  canvas.height = y + pad;
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = "#000";
+  ctx.strokeStyle = "#000";
+  ops.forEach((draw) => draw());
+  const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+  if (!blob) throw new Error("Export du ticket impossible.");
+  return { blob, hasQr: Boolean(qr) };
+}
+
+/** Téléphone : menu de partage (WhatsApp). Ordinateur : image copiée, à coller dans WhatsApp. */
+async function sendWhatsappTicket() {
+  if (!waShareTicket) return;
+  const { file, caption } = waShareTicket;
+  const data = { files: [file], text: caption };
+  if (window.matchMedia("(pointer: coarse)").matches && navigator.canShare?.(data)) {
+    try {
+      await navigator.share(data);
+      closeModal("modal-wa-share");
+    } catch (err) {
+      if (err?.name !== "AbortError") showToast("Partage impossible. Utilisez l'envoi en texte.");
+    }
+    return;
+  }
+  const phone = whatsappPhoneDigits(document.getElementById("wa-share-phone")?.value);
+  if (phone === null) {
+    showToast("Numéro WhatsApp invalide.");
+    return;
+  }
+  let message = "Ticket copié : collez-le dans la conversation WhatsApp (Ctrl+V).";
+  try {
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": file })]);
+  } catch (err) {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(file);
+    a.download = file.name;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    message = "Ticket téléchargé : joignez l'image dans la conversation WhatsApp.";
+  }
+  showToast(message);
+  window.open(`https://wa.me/${phone}?text=${encodeURIComponent(caption)}`, "_blank", "noopener");
+}
+
+/** Lien signé de la page ticket (même lien que le QR du ticket imprimé). */
+async function orderVerifyLink(orderId) {
+  const siteId = currentSiteId();
+  const info = await apiRequest(`/api/order-verify-link?site=${encodeURIComponent(siteId)}&order=${encodeURIComponent(orderId)}`);
+  return {
+    url: `${window.location.origin}/verify-commande?site=${encodeURIComponent(siteId)}&order=${encodeURIComponent(orderId)}&t=${encodeURIComponent(info.token)}`,
+    wave: info.wave,
+  };
+}
+
+async function creditVerifyLink(debiteur) {
+  const siteId = currentSiteId();
+  const debtorKey = debtorDisplayKey(debiteur);
+  const info = await apiRequest(`/api/credit-verify-link?site=${encodeURIComponent(siteId)}&debtor=${encodeURIComponent(debtorKey)}`);
+  return {
+    url: `${window.location.origin}/verify-solde?site=${encodeURIComponent(siteId)}&debtor=${encodeURIComponent(debtorKey)}&t=${encodeURIComponent(info.token)}`,
+    caption: "Vérifier le solde",
+  };
 }
 
 function whatsappLinesText(lignes) {
@@ -20814,35 +21001,34 @@ function whatsappLinesText(lignes) {
     .join("\n");
 }
 
-async function openWhatsappOrder(orderId) {
+function openWhatsappTicket({ title, contact, heading, meta, lignes, total, footer, fileName, verifyLink }) {
+  const site = currentSite();
+  const siteName = site?.nom || "Maquis";
+  const text = [`*${siteName}*`, heading, ...meta, "", whatsappLinesText(lignes), "", `*${total}*`, ...footer].join("\n");
+  const place = [site?.ville, site?.pays].filter(Boolean).join(" ");
+  return openWhatsappShare(title, contact, text, { siteName, place, heading, meta, lignes, total, footer, fileName }, verifyLink);
+}
+
+function openWhatsappOrder(orderId) {
   const order = recordsForSite(state.commandes).find((item) => item.id === orderId);
   if (!order?.lignes?.length) {
     showToast(order ? "Commande vide." : "Commande introuvable.");
     return;
   }
-  const text = [
-    `*${currentSite()?.nom || "Maquis"}*`,
-    `Commande n° ${order.id} du ${formatDateDdMmYyyy(order.date)}`,
-    `Client : ${order.client || "Comptoir"}`,
-    "",
-    whatsappLinesText(order.lignes),
-    "",
-    `*Total à régler : ${fmt(orderTotal(order))} FCFA*`,
-  ].join("\n");
-  openWhatsappShare("Envoyer la commande", order.client, text);
-  // Lien de suivi facultatif (même lien que le QR du ticket) : ajouté si le message n'a pas changé entre-temps.
-  try {
-    const siteId = currentSiteId();
-    const info = await apiRequest(`/api/order-verify-link?site=${encodeURIComponent(siteId)}&order=${encodeURIComponent(orderId)}`);
-    const url = `${window.location.origin}/verify-commande?site=${encodeURIComponent(siteId)}&order=${encodeURIComponent(orderId)}&t=${encodeURIComponent(info.token)}`;
-    const field = document.getElementById("wa-share-text");
-    if (field.value === text) {
-      field.value = `${text}\n\n${info.wave ? "Vérifier ou payer avec Wave" : "Vérifier la commande"} : ${url}`;
-      syncWhatsappShareLink();
-    }
-  } catch (err) {
-    console.error("Lien de verification indisponible :", err);
-  }
+  openWhatsappTicket({
+    title: "Envoyer la commande",
+    contact: order.client,
+    heading: `Commande n° ${order.id} du ${formatDateDdMmYyyy(order.date)}`,
+    meta: [`Client : ${order.client || "Comptoir"}`],
+    lignes: order.lignes,
+    total: `Total à régler : ${fmt(orderTotal(order))} FCFA`,
+    footer: [],
+    fileName: `commande-${order.id}`,
+    verifyLink: async () => {
+      const { url, wave } = await orderVerifyLink(orderId);
+      return { url, caption: wave ? "Vérifier ou payer avec Wave" : "Vérifier la commande" };
+    },
+  });
 }
 
 function openWhatsappInvoice(factureNumber) {
@@ -20851,22 +21037,26 @@ function openWhatsappInvoice(factureNumber) {
     showToast("Facture introuvable.");
     return;
   }
-  const { client, debiteur, date } = lignes[0];
-  const paiements = Object.entries(paymentTotals(lignes)).map(([method, amount]) => `${method} : ${fmt(amount)} FCFA`);
-  const text = [
-    `*${currentSite()?.nom || "Maquis"}*`,
-    `Facture ${factureNumber} du ${formatDateDdMmYyyy(date)}`,
-    `Client : ${client || "Client comptoir"}`,
-    "",
-    whatsappLinesText(lignes),
-    "",
-    `*Total : ${fmt(orderTotal({ lignes }))} FCFA*`,
-    ...paiements,
-    ...(debiteur ? [`Débiteur : ${debiteur}`] : []),
-    "",
-    "Merci pour votre visite.",
-  ].join("\n");
-  openWhatsappShare("Envoyer la facture", debiteur || client, text);
+  const { client, debiteur, date, sourceOrderId } = lignes[0];
+  openWhatsappTicket({
+    title: "Envoyer la facture",
+    contact: debiteur || client,
+    heading: `Facture ${factureNumber} du ${formatDateDdMmYyyy(date)}`,
+    meta: [`Client : ${client || "Client comptoir"}`],
+    lignes,
+    total: `Total : ${fmt(orderTotal({ lignes }))} FCFA`,
+    footer: [
+      ...Object.entries(paymentTotals(lignes)).map(([method, amount]) => `${method} : ${fmt(amount)} FCFA`),
+      ...(debiteur ? [`Débiteur : ${debiteur}`] : []),
+      "Merci pour votre visite.",
+    ],
+    fileName: `facture-${factureNumber}`,
+    verifyLink: async () => {
+      if (debiteur) return creditVerifyLink(debiteur);
+      if (!sourceOrderId) return null;
+      return { url: (await orderVerifyLink(sourceOrderId)).url, caption: "Vérifier la facture" };
+    },
+  });
 }
 
 async function printInvoice(factureNumber) {
@@ -24780,6 +24970,7 @@ document.getElementById("fab-btn").addEventListener("click", () => {
   document.getElementById("s-price-location-value").addEventListener("input", commitStockPriceInput);
   document.getElementById("save-charge-btn").addEventListener("click", () => saveCharge().catch(handleApiError));
   document.getElementById("save-params-btn").addEventListener("click", () => saveParams().catch(handleApiError));
+  document.getElementById("wa-share-image")?.addEventListener("click", () => sendWhatsappTicket().catch(handleApiError));
   document.getElementById("wa-share-phone")?.addEventListener("input", syncWhatsappShareLink);
   document.getElementById("wa-share-text")?.addEventListener("input", syncWhatsappShareLink);
   document.getElementById("wa-share-send")?.addEventListener("click", (event) => {
