@@ -124,6 +124,13 @@ PORTAL_SSO_SECRET = os.environ.get("PORTAL_SSO_SECRET", "portail-sso-dev-secret-
 # en production — sinon plus personne ne peut se connecter (incident du 25/07/2026).
 PORTAIL_URL = os.environ.get("PORTAIL_URL", "http://localhost:9000")
 PORTAIL_URL_CONFIGURED = bool(os.environ.get("PORTAIL_URL", "").strip())
+_PORTAL_SSO_DEFAULT_SECRET = "portail-sso-dev-secret-change-in-production"
+
+
+def portal_sso_enabled() -> bool:
+    """Vrai seulement si le portail est configuré ET avec un secret SSO non par défaut (>= 32 car.)."""
+    secret = os.environ.get("PORTAL_SSO_SECRET", "").strip()
+    return PORTAIL_URL_CONFIGURED and len(secret) >= 32 and secret != _PORTAL_SSO_DEFAULT_SECRET
 
 
 def _env_first(*names: str, default: str = "") -> str:
@@ -6170,6 +6177,12 @@ class AppHandler(BaseHTTPRequestHandler):
             self.send_json(HTTPStatus.OK, {"payments": {str(k): v for k, v in summaries.items()}})
             return
         if get_path == "/sso":
+            # SSO désactivé tant que le portail n'est pas configuré avec un secret propre :
+            # sinon le secret par défaut (public dans le code) permettrait de forger un jeton.
+            if not portal_sso_enabled():
+                audit_log("sso_disabled_attempt", {"ip": self.client_ip()})
+                self.send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+                return
             token_raw = str((query.get("token") or [""])[0]).strip()
             sso_user = _verify_portal_sso_token(token_raw)
             if sso_user is None:
@@ -6181,11 +6194,27 @@ class AppHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             aids_sso = store.all_site_ids()
+            # Rôle et périmètre recalculés depuis le compte local (jamais depuis le jeton).
+            with store._lock:
+                sso_row = auth_user_row_by_username(
+                    str(sso_user.get("username", "")), store._state["auth"]["users"]
+                )
+                sso_row = dict(sso_row) if sso_row else None
+            if sso_row is None:
+                audit_log("sso_unknown_user", {"ip": self.client_ip(), "username": str(sso_user.get("username", ""))[:64]})
+                self.send_response(HTTPStatus.FOUND)
+                self._send_security_headers()
+                self.send_header("Location", PORTAIL_URL.rstrip("/") + "/?error=sso_invalid")
+                self.end_headers()
+                return
+            sso_username = str(sso_row.get("username", ""))
+            sso_role = str(sso_row.get("role", ""))
             sso_allowed = [
-                sid for sid in (sso_user.get("allowedSiteIds") or aids_sso) if sid in aids_sso
+                sid for sid in (sso_row.get("allowedSiteIds") or []) if sid in aids_sso
             ] or (aids_sso[:1] if aids_sso else [])
-            sso_role = str(sso_user.get("role", ""))
-            sso_username = str(sso_user.get("username", ""))
+            if sso_username.strip().lower() in ("admin", "tanoh"):
+                sso_role = "superadmin"
+                sso_allowed = list(aids_sso)
             sso_gs = compute_global_superadmin(sso_username, sso_role, sso_allowed, aids_sso)
             sess_token = sessions.create(
                 sso_username,
