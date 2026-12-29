@@ -20836,6 +20836,7 @@ async function openWhatsappShare(title, client, text, ticket, verifyLink) {
     const { blob, hasQr } = await renderTicketImage(ticket, link);
     if (seq !== waShareSeq) return;
     waShareTicket = {
+      linkPreview: Boolean(link?.url.includes("/verify-commande?")),
       file: new File([blob], `${ticket.fileName.replace(/[^\w-]+/g, "-")}.png`, { type: "image/png" }),
       caption: [`*${ticket.siteName}*`, ticket.heading, ticket.total, ...(link ? [`${link.caption} : ${link.url}`] : [])].join("\n"),
     };
@@ -20944,7 +20945,18 @@ async function renderTicketImage(ticket, link) {
 /** Téléphone : menu de partage (WhatsApp). Ordinateur : image copiée, à coller dans WhatsApp. */
 async function sendWhatsappTicket() {
   if (!waShareTicket) return;
-  const { file, caption } = waShareTicket;
+  const { file, caption, linkPreview } = waShareTicket;
+  const phone = whatsappPhoneDigits(document.getElementById("wa-share-phone")?.value);
+  if (phone === null) {
+    showToast("Numéro WhatsApp invalide.");
+    return;
+  }
+  // WhatsApp n'accepte pas d'image vers un numéro imposé : on envoie le lien, dont l'aperçu montre le QR code.
+  if (phone && linkPreview) {
+    window.open(`https://wa.me/${phone}?text=${encodeURIComponent(caption)}`, "_blank", "noopener");
+    closeModal("modal-wa-share");
+    return;
+  }
   const data = { files: [file], text: caption };
   if (window.matchMedia("(pointer: coarse)").matches && navigator.canShare?.(data)) {
     try {
@@ -20953,11 +20965,6 @@ async function sendWhatsappTicket() {
     } catch (err) {
       if (err?.name !== "AbortError") showToast("Partage impossible. Utilisez l'envoi en texte.");
     }
-    return;
-  }
-  const phone = whatsappPhoneDigits(document.getElementById("wa-share-phone")?.value);
-  if (phone === null) {
-    showToast("Numéro WhatsApp invalide.");
     return;
   }
   let message = "Ticket copié : collez-le dans la conversation WhatsApp (Ctrl+V).";

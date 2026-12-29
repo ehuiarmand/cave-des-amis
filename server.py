@@ -3546,7 +3546,24 @@ def _verify_commande_wave_html(
     )
 
 
-def _verify_commande_html(site_name: str | None, order_id: int, info: dict[str, Any] | None, extra_html: str = "") -> str:
+def _ticket_preview_meta(site_name: str, order_id: int, info: dict[str, Any], page_url: str) -> str:
+    """Balises d'aperçu de lien : WhatsApp affiche le QR code du ticket sous le message."""
+    amount = f"{float(info.get('total') or 0):,.0f}".replace(",", " ")
+    facture = info.get("factureNumber")
+    title = f"{site_name} — " + (f"Facture {facture}" if facture else f"Commande n° {order_id}")
+    tags = {
+        "og:type": "website",
+        "og:title": title,
+        "og:description": f"{'Total' if info.get('paid') else 'Total à régler'} : {amount} FCFA",
+        "og:image": "https://quickchart.io/qr?" + urlencode({"size": 600, "margin": 2, "text": page_url}),
+        "og:image:type": "image/png",
+        "og:image:width": "600",
+        "og:image:height": "600",
+    }
+    return "".join(f'<meta property="{k}" content="{escape_html(v)}">' for k, v in tags.items())
+
+
+def _verify_commande_html(site_name: str | None, order_id: int, info: dict[str, Any] | None, extra_html: str = "", head_html: str = "") -> str:
     """Page HTML mobile-friendly affichee au scan du QR de verification d'un ticket de commande."""
     if info is None:
         return (
@@ -3604,7 +3621,7 @@ def _verify_commande_html(site_name: str | None, order_id: int, info: dict[str, 
     return (
         "<!DOCTYPE html><html lang=\"fr\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-        f"<title>Verification — Commande #{order_id}</title>"
+        f"<title>Verification — Commande #{order_id}</title>{head_html}"
         "<style>body{font-family:Arial,sans-serif;padding:32px;text-align:center;color:#111}"
         ".box{max-width:360px;margin:0 auto;border:2px solid #ddd;border-radius:14px;padding:24px}"
         f".status{{display:inline-block;padding:8px 22px;border-radius:24px;font-weight:800;"
@@ -6521,7 +6538,13 @@ class AppHandler(BaseHTTPRequestHandler):
             payment = order_payment_view(site_id, order_id, ctx)
             pay_error = "Choix de paiement impossible. Vérifiez le montant ou adressez-vous au serveur." if (query.get("pay") or [""])[0] == "err" else ""
             wave_html = _verify_commande_wave_html(site_id, order_id, token, info, wave_paid, wave_flag, payment, pay_error)
-            self.send_html(HTTPStatus.OK, _verify_commande_html(info["siteName"], order_id, info, wave_html))
+            # Même adresse que le QR du ticket ; l'hôte n'est repris que s'il a une forme valide.
+            host = str(self.headers.get("Host") or "")
+            meta = ""
+            if re.fullmatch(r"[A-Za-z0-9.-]+(:\d+)?", host):
+                page_url = f"https://{host}/verify-commande?" + urlencode({"site": site_id, "order": order_id, "t": token})
+                meta = _ticket_preview_meta(info["siteName"], order_id, info, page_url)
+            self.send_html(HTTPStatus.OK, _verify_commande_html(info["siteName"], order_id, info, wave_html, meta))
             return
         if get_path == "/api/table-verify-link":
             session = self.require_session()
