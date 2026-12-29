@@ -8841,11 +8841,55 @@ function assertCanSellOrToast(saleDateStr, siteId = currentSiteId()) {
   return true;
 }
 
+
+/** Si la date comptable de la commande est déjà clôturée, bascule sur le jour ouvert. */
+function ensureOrderDateOpenForSales(order) {
+  if (!order) return null;
+  const sid = order.siteId || currentSiteId();
+  const d = String(order.date || "").slice(0, 10);
+  if (!/\d{4}-\d{2}-\d{2}/.test(d)) return d || workingDate();
+  const openDay = String(pdjCalendarDate() || workingDate() || today()).slice(0, 10);
+  const dayClosed = Boolean(stockCheckForSiteDate(d, sid));
+  const target = dayClosed && openDay && openDay !== d && !stockCheckForSiteDate(openDay, sid)
+    ? openDay
+    : d;
+  // Toujours aligner les lignes (une commande déjà basculée peut garder d'anciennes line.date).
+  let linesFixed = 0;
+  (order.lignes || []).forEach((line) => {
+    if (!line || typeof line !== "object") return;
+    const ld = String(line.date || "").slice(0, 10);
+    if (ld !== target) {
+      line.date = target;
+      linesFixed += 1;
+    }
+  });
+  if (dayClosed && target !== d) {
+    const prev = d;
+    order.date = target;
+    showToast(`Commande #${order.id} : journée du ${formatDateDdMmYyyy(prev)} clôturée → basculée sur le ${formatDateDdMmYyyy(target)}.`);
+    return target;
+  }
+  if (String(order.date || "").slice(0, 10) !== target) order.date = target;
+  if (linesFixed && dayClosed) {
+    showToast(`Commande #${order.id} : dates articles alignées sur le ${formatDateDdMmYyyy(target)}.`);
+  }
+  return target;
+}
+
 function journalEncaisseDisabledForOrder(order) {
   if (!order) return false;
   const d = String(order.date || "").slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return true;
   const sid = order.siteId || currentSiteId();
+  // Jour clôturé : on laisse le bouton actif ; ensureOrderDateOpenForSales basculera à l'encaissement.
+  if (stockCheckForSiteDate(d, sid)) {
+    const openDay = String(pdjCalendarDate() || workingDate() || today()).slice(0, 10);
+    if (openDay && openDay !== d && !stockCheckForSiteDate(openDay, sid)
+        && !dayBookNeedsCashOpening(dayBookFor(openDay, sid))) {
+      if (serveusePlanningBlocksSale(openDay, sid)) return true;
+      return false;
+    }
+  }
   if (serveusePlanningBlocksSale(d, sid)) return true;
   if (!PDJ_REQUIRE_CASH_OPENING) return false;
   return !journalAllowsSalesForDate(d, sid).ok;
@@ -10045,6 +10089,7 @@ async function renderServeuseSalesHistoryPage() {
         </div>
         <div class="order-actions">
           <button type="button" class="mini-btn" data-print-invoice="${escapeHtml(invoice.factureNumber)}">Imprimer facture</button>
+          <button type="button" class="mini-btn" data-wa-invoice="${escapeHtml(invoice.factureNumber)}">WhatsApp</button>
         </div>
       </article>`;
     }).join("")
@@ -10135,6 +10180,7 @@ async function renderSalesHistory() {
         <div class="order-actions">
           ${canAnyAdmin() ? `<button type="button" class="mini-btn" data-change-date-invoice="${escapeHtml(invoice.factureNumber)}" title="Changer la date comptable">Changer date</button>` : ""}
           <button type="button" class="mini-btn" data-print-invoice="${escapeHtml(invoice.factureNumber)}">Imprimer facture</button>
+          <button type="button" class="mini-btn" data-wa-invoice="${escapeHtml(invoice.factureNumber)}">WhatsApp</button>
         </div>
       </article>`;
     }).join("")
@@ -10613,7 +10659,7 @@ function openOrderDetailModal(orderKey) {
       </table>
     </div>
     <div class="order-actions" style="margin-top:14px">
-      ${order._isPaid && order.factureNumber ? `<button type="button" class="mini-btn" data-print-invoice="${escapeHtml(order.factureNumber)}">Imprimer facture</button>` : `<button type="button" class="mini-btn" data-print-order="${escapeHtml(order.id)}">Ticket</button>`}
+      ${order._isPaid && order.factureNumber ? `<button type="button" class="mini-btn" data-print-invoice="${escapeHtml(order.factureNumber)}">Imprimer facture</button> <button type="button" class="mini-btn" data-wa-invoice="${escapeHtml(order.factureNumber)}">WhatsApp</button>` : `<button type="button" class="mini-btn" data-print-order="${escapeHtml(order.id)}">Ticket</button> <button type="button" class="mini-btn" data-wa-order="${escapeHtml(order.id)}">WhatsApp</button>`}
     </div>
   `;
   openModal("modal-order-detail");
@@ -10790,6 +10836,7 @@ function renderOrders() {
           <button type="button" class="mini-btn" data-add-line-order="${order.id}">Ajouter un article</button>
           <button type="button" class="mini-btn" data-kit-mix-order="${order.id}">Kit mixte</button>
           <button type="button" class="mini-btn" data-print-order="${order.id}">Ticket</button>
+          <button type="button" class="mini-btn" data-wa-order="${order.id}">WhatsApp</button>
           ${nextAction}
           ${canDeleteOrder(order) ? `<button type="button" class="mini-btn" data-delete-order="${order.id}">Annuler commande</button>` : ""}
         </div>
@@ -10815,6 +10862,28 @@ function srCartQtyTotal(article, packSize) {
   return srCart.filter((c) => c.article === article && c.packSize === packSize).reduce((s, c) => s + c.qty, 0);
 }
 
+/** Bouteilles disponibles : stock physique moins commandes ouvertes (hors commande en cours de renvoi). */
+function srAvailableBottles(article) {
+  return stockAvailabilityForLine(article, 0, srPendingOrderId).available;
+}
+
+/** Quantité max d'une ligne du panier, en déduisant les autres lignes du même article (unité/kit, cave/terrasse). */
+function srMaxQty(article, packSize, location) {
+  const target = articleMatchKey(article);
+  const pack = Math.max(1, Number(packSize) || 1);
+  const usedElsewhere = srCart
+    .filter((c) => articleMatchKey(c.article) === target && !(c.article === article && c.packSize === pack && c.location === location))
+    .reduce((sum, c) => sum + c.qty * Math.max(1, Number(c.packSize) || 1), 0);
+  return Math.max(0, Math.floor((srAvailableBottles(article) - usedElsewhere) / pack));
+}
+
+function srClampQty(article, packSize, location, wanted) {
+  const max = srMaxQty(article, packSize, location);
+  if (wanted <= max) return wanted;
+  showToast(`Stock insuffisant pour ${article}. Disponible : ${fmt(srAvailableBottles(article))} bouteille(s).`);
+  return max;
+}
+
 function srUpdateQty(article, packSize, delta) {
   const location = srCurrentLoc();
   const product = findKnownProduct(article);
@@ -10823,7 +10892,7 @@ function srUpdateQty(article, packSize, delta) {
   const prix = formatPrice(format || { prixInterieur: product.prixInt, prixExterieur: product.prixExt }, location);
   const idx = srCart.findIndex((c) => c.article === article && c.packSize === packSize && c.location === location);
   const current = idx >= 0 ? srCart[idx].qty : 0;
-  const next = Math.max(0, current + delta);
+  const next = srClampQty(article, packSize, location, Math.max(0, current + delta));
   if (next === 0 && idx >= 0) srCart.splice(idx, 1);
   else if (next > 0 && idx >= 0) srCart[idx].qty = next;
   else if (next > 0) srCart.push({ article, cat: product.cat || "Autres", prix, packSize: Number(packSize), qty: next, location });
@@ -10837,7 +10906,7 @@ function srSetQty(article, packSize, newQty) {
   if (!product) return;
   const format = (product.formatsVente || []).find((f) => Number(f.quantite) === Number(packSize)) || null;
   const prix = formatPrice(format || { prixInterieur: product.prixInt, prixExterieur: product.prixExt }, location);
-  const qty = Math.max(0, Math.floor(Number(newQty) || 0));
+  const qty = srClampQty(article, packSize, location, Math.max(0, Math.floor(Number(newQty) || 0)));
   const idx = srCart.findIndex((c) => c.article === article && c.packSize === packSize && c.location === location);
   if (qty === 0 && idx >= 0) srCart.splice(idx, 1);
   else if (qty > 0 && idx >= 0) srCart[idx].qty = qty;
@@ -10853,6 +10922,9 @@ function srItemCard(item, loc) {
   const qtyLoc = srCartQtyForLoc(item.article, packSz, loc);
   const qtyOther = srCartQtyTotal(item.article, packSz) - qtyLoc;
   const stock = stockActuel(item);
+  const dispo = srAvailableBottles(item.article);
+  const maxQty = srMaxQty(item.article, packSz, loc);
+  const incBlocked = qtyLoc >= maxQty;
   const hasQty = qtyLoc > 0;
   const otherLabel = loc.startsWith("Ext") ? "Cave" : "Terr.";
   const artEsc = escapeHtml(item.article);
@@ -10863,14 +10935,14 @@ function srItemCard(item, loc) {
   const formatBadge = saleFormatLabel(format);
   const badgeStyle = packSz > 1 ? "background:#fff3e0;color:#e65100" : "background:#e8f5e9;color:#2e7d32";
   html += "<p style='margin:0 0 2px;font-size:0.92rem;font-weight:600;color:#212121;white-space:nowrap;overflow:hidden;text-overflow:ellipsis'>" + artEsc + " <small style='" + badgeStyle + ";border-radius:3px;padding:1px 4px;font-size:0.7rem'>" + escapeHtml(formatBadge) + "</small></p>";
-  html += "<p style='margin:0;font-size:0.78rem;color:#757575'>" + fmt(prix) + " FCFA · Stock : " + fmt(stock) + (qtyOther > 0 ? " · <b style='color:#1976d2'>" + otherLabel + " x" + qtyOther + "</b>" : "") + "</p>";
+  html += "<p style='margin:0;font-size:0.78rem;color:#757575'>" + fmt(prix) + " FCFA · Stock : " + fmt(stock) + (dispo < stock ? " · Dispo : " + fmt(dispo) : "") + (qtyOther > 0 ? " · <b style='color:#1976d2'>" + otherLabel + " x" + qtyOther + "</b>" : "") + "</p>";
   html += "</div>";
   html += "<div style='display:flex;align-items:center;gap:5px;flex-shrink:0'>";
   if (hasQty) {
     html += "<button type='button' class='sr-dec' data-sr-article='" + artEsc + "' data-sr-pack='" + packSz + "' style='width:30px;height:30px;border-radius:50%;border:1px solid #bdbdbd;background:#fff;font-size:1.1rem;cursor:pointer;color:#212121'>−</button>";
-    html += "<input type='number' min='0' value='" + qtyLoc + "' class='sr-qty-input' data-sr-article='" + artEsc + "' data-sr-pack='" + packSz + "' style='width:44px;text-align:center;font-weight:700;font-size:0.95rem;border:1px solid #90caf9;border-radius:6px;padding:2px 4px;color:#1976d2;background:#e3f2fd'>";
+    html += "<input type='number' min='0' max='" + maxQty + "' value='" + qtyLoc + "' class='sr-qty-input' data-sr-article='" + artEsc + "' data-sr-pack='" + packSz + "' style='width:44px;text-align:center;font-weight:700;font-size:0.95rem;border:1px solid #90caf9;border-radius:6px;padding:2px 4px;color:#1976d2;background:#e3f2fd'>";
   }
-  html += "<button type='button' class='sr-inc' data-sr-article='" + artEsc + "' data-sr-pack='" + packSz + "' style='width:30px;height:30px;border-radius:50%;border:none;background:#1976d2;color:#fff;font-size:1.2rem;cursor:pointer;font-weight:700'>+</button>";
+  html += "<button type='button' class='sr-inc' data-sr-article='" + artEsc + "' data-sr-pack='" + packSz + "'" + (incBlocked ? " disabled title='Stock disponible atteint'" : "") + " style='width:30px;height:30px;border-radius:50%;border:none;background:" + (incBlocked ? "#bdbdbd" : "#1976d2") + ";color:#fff;font-size:1.2rem;cursor:" + (incBlocked ? "not-allowed" : "pointer") + ";font-weight:700'>+</button>";
   html += "</div></div>";
   return html;
 }
@@ -10915,7 +10987,7 @@ function srCartAction(idx, action, value) {
   if (action === "remove") {
     srCart.splice(idx, 1);
   } else if (action === "set") {
-    const qty = Math.max(0, Math.floor(Number(value) || 0));
+    const qty = srClampQty(item.article, item.packSize, item.location, Math.max(0, Math.floor(Number(value) || 0)));
     if (qty === 0) srCart.splice(idx, 1);
     else srCart[idx].qty = qty;
   }
@@ -10963,6 +11035,16 @@ function openSaisieRapide() {
   openOrderEditor(null);
 }
 
+/** Disponible pour une nouvelle ligne, en déduisant aussi les lignes déjà présentes dans la commande. */
+function srAvailabilityForOrder(article, bottles, order) {
+  const avail = stockAvailabilityForLine(article, bottles, order.id, null);
+  const target = articleMatchKey(article);
+  const alreadyInOrder = (order.lignes || [])
+    .filter((line) => articleMatchKey(line.article) === target)
+    .reduce((sum, line) => sum + lineBottleQty(line, avail.stockItem), 0);
+  return { ...avail, available: Math.max(0, avail.available - alreadyInOrder) };
+}
+
 async function submitSaisieRapide() {
   if (!srCart.length) { showToast("Ajoutez au moins un article."); return; }
   if (saisieRapideSubmitInFlight.has("submit")) {
@@ -11003,7 +11085,7 @@ async function submitSaisieRapide() {
         if (!product) { errors.push(item.article); continue; }
         const packSize = Math.max(1, Number(item.packSize) || 1);
         const bottles = item.qty * packSize;
-        const avail = stockAvailabilityForLine(product.article, bottles, order.id, null);
+        const avail = srAvailabilityForOrder(product.article, bottles, order);
         if (!avail.stockItem || avail.available < bottles) {
           errors.push(`${item.article} (stock insuffisant : ${fmt(avail.available)} btl)`);
           continue;
@@ -11103,7 +11185,7 @@ async function submitSaisieRapide() {
       const product = findKnownProduct(item.article);
       if (!product) { errors.push(item.article); continue; }
       const bottles = item.qty * item.packSize;
-      const avail = stockAvailabilityForLine(product.article, bottles, order.id, null);
+      const avail = srAvailabilityForOrder(product.article, bottles, order);
       if (!avail.stockItem || avail.available < bottles) {
         errors.push(`${item.article} (stock insuffisant : ${fmt(avail.available)} btl)`);
         continue;
@@ -14771,6 +14853,7 @@ function openOrderEditor(orderId = null) {
   syncDualZonePricingUi();
   activeOrderId = orderId;
   const order = orderId ? recordsForSite(state.commandes).find((item) => item.id === orderId) : null;
+  if (order) ensureOrderDateOpenForSales(order);
   populateOrderSelect();
   if (orderId && !order) {
     showToast("Commande introuvable.");
@@ -17812,13 +17895,20 @@ async function saveOrderLine() {
   }
   const selectedOrderId = Number(document.getElementById("v-order-select").value) || activeOrderId;
   const creatingNewOrder = !selectedOrderId;
-  if (!assertCanSellOrToast(date, currentSiteId())) return;
   const existingOrder = selectedOrderId
     ? recordsForSite(state.commandes).find((item) => item.id === selectedOrderId)
     : null;
+  if (existingOrder) {
+    const moved = ensureOrderDateOpenForSales(existingOrder);
+    if (moved && document.getElementById("v-date")) document.getElementById("v-date").value = moved;
+  }
+  const saleDate = existingOrder
+    ? String(existingOrder.date || date).slice(0, 10)
+    : date;
+  if (!assertCanSellOrToast(saleDate, currentSiteId())) return;
   const clientTrim = (document.getElementById("v-client").value || "").trim();
   if (!assertNomClientQrCommandeOuToast(clientTrim, existingOrder)) return;
-  const order = ensureOrder(document.getElementById("v-client").value, date, document.getElementById("v-note").value);
+  const order = ensureOrder(document.getElementById("v-client").value, saleDate, document.getElementById("v-note").value);
   const requestedBottles = (Number(document.getElementById("v-qty").value) || 1) * Math.max(1, Number(format?.quantite) || Number(product?.packSize) || 1);
   const availability = stockAvailabilityForLine(product.article, requestedBottles, order.id, null);
   if (!availability.stockItem || availability.available < requestedBottles) {
@@ -18058,7 +18148,7 @@ async function finalizeOrder(orderId = activeOrderId) {
     showToast("Indiquez le nom du client ou de la table (obligatoire pour les commandes creees par QR).");
     return;
   }
-  const saleDateGuard = String(order.date || today()).slice(0, 10);
+  const saleDateGuard = ensureOrderDateOpenForSales(order) || String(order.date || today()).slice(0, 10);
   if (!assertCanSellOrToast(saleDateGuard, order.siteId || currentSiteId())) return;
   const orderTotal = order.lignes.reduce((sum, line) => sum + calcNet(line), 0);
   const paymentMix = readPaymentMix(orderTotal);
@@ -18131,13 +18221,15 @@ async function finalizeOrder(orderId = activeOrderId) {
   const prevFinalizeText = finalizeBtn ? finalizeBtn.textContent : "";
   if (finalizeBtn) { finalizeBtn.disabled = true; finalizeBtn.textContent = "Enregistrement…"; }
 
+  let persistedOk = false;
   try {
+    const venteDate = saleDateGuard || String(order.date || today()).slice(0, 10);
     const ventes = order.lignes.map((line) => ({
       id: state.nextId.vente++,
       siteId: order.siteId || currentSiteId(),
       sourceOrderId: oid,
       factureNumber,
-      date: line.date || order.date || today(),
+      date: venteDate,
       soldAt: encaisseAt,
       client: order.client,
       table: order.table || order.client,
@@ -18174,7 +18266,7 @@ async function finalizeOrder(orderId = activeOrderId) {
         stockItem.lastSortieBy = sessionUser || "Serveur";
         consumePhysicalStock(stockItem, bottles);
         drainArticleCasiers(stockItem.article, bottles, { motif: "vente", commentaire: `Facture ${factureNumber}`, factureNumber });
-        const saleDate = String(line.date || order.date || today()).slice(0, 10);
+        const saleDate = venteDate;
         const promoForLine = activePromotion(stockItem, saleDate);
         if (promoForLine && promoForLine.stockPromoRestant != null) {
           const cs = Math.max(1, caseSize(stockItem));
@@ -18250,28 +18342,39 @@ async function finalizeOrder(orderId = activeOrderId) {
       encaissementPatch.clientAvoirs = newRowsPrepended(rollback.clientAvoirs, state.clientAvoirs);
     }
     await persistStatePatch(encaissementPatch);
+    persistedOk = true;
 
     closeModal("modal-vente");
     closeModal("modal-finalize");
     resetOrderForm();
-    if (currentPage === "home") renderDashboard();
-    if (currentPage === "stock" && stockSubTab === "casiers") renderCasiers();
-    renderVentesPage();
+    try {
+      if (currentPage === "home") renderDashboard();
+      if (currentPage === "stock" && stockSubTab === "casiers") renderCasiers();
+      renderVentesPage();
+    } catch (renderErr) {
+      console.warn("finalizeOrder render after save", renderErr);
+    }
     showToast(`Facture ${factureNumber} enregistree pour ${order.client}.`);
     showFinalizeSuccess(factureNumber);
   } catch (e) {
-    state.ventes = rollback.ventes;
-    state.commandes = rollback.commandes;
-    state.stock = rollback.stock;
-    state.nextId = rollback.nextId;
-    state.casiers = rollback.casiers;
-    state.casierMouvements = rollback.casierMouvements;
-    state.clientAvoirs = rollback.clientAvoirs;
-    handleApiError(e);
-    const net =
-      !navigator.onLine
-      || (typeof e?.message === "string" && (e.message.includes("Failed to fetch") || e.message.includes("NetworkError")));
-    showToast(net ? "Problème réseau : rien n'a été encaissé. Réessayez." : "L'encaissement n'a pas été enregistré.");
+    if (!persistedOk) {
+      state.ventes = rollback.ventes;
+      state.commandes = rollback.commandes;
+      state.stock = rollback.stock;
+      state.nextId = rollback.nextId;
+      state.casiers = rollback.casiers;
+      state.casierMouvements = rollback.casierMouvements;
+      state.clientAvoirs = rollback.clientAvoirs;
+      handleApiError(e);
+      const net =
+        !navigator.onLine
+        || (typeof e?.message === "string" && (e.message.includes("Failed to fetch") || e.message.includes("NetworkError")));
+      showToast(net ? "Problème réseau : rien n'a été encaissé. Réessayez." : "L'encaissement n'a pas été enregistré.");
+    } else {
+      console.warn("finalizeOrder post-save error", e);
+      showToast(`Facture ${factureNumber} enregistree pour ${order.client}.`);
+      try { showFinalizeSuccess(factureNumber); } catch (_) { /* ignore */ }
+    }
   } finally {
     finalizeOrderInFlight.delete(oid);
     if (finalizeBtn) { finalizeBtn.disabled = false; finalizeBtn.textContent = prevFinalizeText; }
@@ -18303,7 +18406,7 @@ function openFinalizeDialog(orderId = activeOrderId) {
     showToast("Indiquez le nom du client ou de la table (obligatoire pour les commandes creees par QR).");
     return;
   }
-  const saleD = String(order.date || today()).slice(0, 10);
+  const saleD = ensureOrderDateOpenForSales(order) || String(order.date || today()).slice(0, 10);
   if (!assertCanSellOrToast(saleD, order.siteId || currentSiteId())) return;
   pendingFinalizeOrderId = orderId;
   resetFinalizeModalUi();
@@ -20596,6 +20699,96 @@ async function printOrderTicket(orderId = activeOrderId) {
   }
   ticketWindow.document.write(`<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><title>Ticket ${escapeHtml(order.client)}</title><style>@page{size:58mm auto;margin:0}*{box-sizing:border-box}html,body{margin:0;padding:0}body{font-family:Arial,Helvetica,sans-serif;width:58mm;padding:1.5mm 2mm;color:#000;font-size:12px;line-height:1.35;word-wrap:break-word;overflow-wrap:break-word}h1{font-size:15px;font-weight:900;text-align:center;text-transform:uppercase;margin:0 0 3px}p{margin:0 0 4px;font-size:11px}table{width:100%;border-collapse:collapse;margin-top:6px;table-layout:fixed}td,th{padding:2px 0;border-bottom:1px dashed #000;text-align:left;font-size:10.5px;word-wrap:break-word;overflow-wrap:break-word;vertical-align:top}th:nth-child(1),td:nth-child(1){width:52%}th:nth-child(2),td:nth-child(2){width:16%;text-align:center}th:nth-child(3),td:nth-child(3){width:32%;text-align:right}.total{margin-top:8px;font-size:14px;font-weight:700;border-top:1px dashed #000;padding-top:4px}.muted{color:#000;font-size:10px}.date{font-weight:900;font-size:11.5px}.qr-verify{text-align:center;margin-top:10px;padding-top:8px;border-top:1px dashed #000}.qr-verify img{width:90px;height:90px}.qr-verify p{font-size:8.5px;color:#000;margin:4px 0 0}.cut-line{margin-top:10px;border-top:1px dashed #000;text-align:center;font-size:9px;padding-top:3px}</style></head><body><h1>${escapeHtml(site?.nom || "Maquis")}</h1><p>${escapeHtml(site?.ville || "")} ${escapeHtml(site?.pays || "")}</p><p class="muted">Client: ${escapeHtml(order.client || "Comptoir")}</p><p class="date">Date: ${escapeHtml(formatDateDdMmYyyy(order.date))}</p><table><thead><tr><th>Article</th><th>Qté</th><th>Montant</th></tr></thead><tbody>${order.lignes.map((line) => `<tr><td>${escapeHtml(line.article)}</td><td>${escapeHtml(lineQtyLabel(line, stockItemForArticle(line.article)))}</td><td>${fmt(calcNet(line))}</td></tr>`).join("")}</tbody></table><p class="total">Total: ${fmt(total)} FCFA</p><p class="muted">${escapeHtml(order.note || "")}</p>${qrSection}<p class="cut-line">✂ - - - - - - - - - - - - - - - - - - - -</p><script>window.onload=function(){window.print();}</script></body></html>`);
   ticketWindow.document.close();
+}
+
+/** Numéro au format wa.me (chiffres, indicatif inclus). "" si vide, null si invalide. */
+function whatsappPhoneDigits(raw) {
+  const value = String(raw || "").trim();
+  if (!value) return "";
+  let digits = value.replace(/\D/g, "");
+  if (digits.startsWith("00")) digits = digits.slice(2);
+  // Numéro ivoirien local (10 chiffres commençant par 0) : ajout de l'indicatif 225.
+  else if (!value.startsWith("+") && digits.length === 10 && digits.startsWith("0")) digits = `225${digits}`;
+  return /^[1-9]\d{9,14}$/.test(digits) ? digits : null;
+}
+
+/** Met à jour le lien d'envoi ; retourne false si le numéro saisi est invalide. */
+function syncWhatsappShareLink() {
+  const link = document.getElementById("wa-share-send");
+  const phone = whatsappPhoneDigits(document.getElementById("wa-share-phone")?.value);
+  const text = document.getElementById("wa-share-text")?.value || "";
+  if (!link || phone === null) return false;
+  link.href = `https://wa.me/${phone}?text=${encodeURIComponent(text)}`;
+  return true;
+}
+
+function openWhatsappShare(title, client, text) {
+  document.getElementById("wa-share-title").textContent = title;
+  document.getElementById("wa-share-phone").value = loyaltyProfileByKey(debtorDisplayKey(client || ""))?.phone || "";
+  document.getElementById("wa-share-text").value = text;
+  syncWhatsappShareLink();
+  openModal("modal-wa-share");
+}
+
+function whatsappLinesText(lignes) {
+  return lignes
+    .map((line) => `- ${line.article} x ${lineQtyLabel(line, stockItemForArticle(line.article))} : ${fmt(calcNet(line))} FCFA`)
+    .join("\n");
+}
+
+async function openWhatsappOrder(orderId) {
+  const order = recordsForSite(state.commandes).find((item) => item.id === orderId);
+  if (!order?.lignes?.length) {
+    showToast(order ? "Commande vide." : "Commande introuvable.");
+    return;
+  }
+  const text = [
+    `*${currentSite()?.nom || "Maquis"}*`,
+    `Commande n° ${order.id} du ${formatDateDdMmYyyy(order.date)}`,
+    `Client : ${order.client || "Comptoir"}`,
+    "",
+    whatsappLinesText(order.lignes),
+    "",
+    `*Total à régler : ${fmt(orderTotal(order))} FCFA*`,
+  ].join("\n");
+  openWhatsappShare("Envoyer la commande", order.client, text);
+  // Lien de suivi facultatif (même lien que le QR du ticket) : ajouté si le message n'a pas changé entre-temps.
+  try {
+    const siteId = currentSiteId();
+    const info = await apiRequest(`/api/order-verify-link?site=${encodeURIComponent(siteId)}&order=${encodeURIComponent(orderId)}`);
+    const url = `${window.location.origin}/verify-commande?site=${encodeURIComponent(siteId)}&order=${encodeURIComponent(orderId)}&t=${encodeURIComponent(info.token)}`;
+    const field = document.getElementById("wa-share-text");
+    if (field.value === text) {
+      field.value = `${text}\n\n${info.wave ? "Vérifier ou payer avec Wave" : "Vérifier la commande"} : ${url}`;
+      syncWhatsappShareLink();
+    }
+  } catch (err) {
+    console.error("Lien de verification indisponible :", err);
+  }
+}
+
+function openWhatsappInvoice(factureNumber) {
+  const lignes = recordsForSite(state.ventes).filter((item) => item.factureNumber === factureNumber);
+  if (!lignes.length) {
+    showToast("Facture introuvable.");
+    return;
+  }
+  const { client, debiteur, date } = lignes[0];
+  const paiements = Object.entries(paymentTotals(lignes)).map(([method, amount]) => `${method} : ${fmt(amount)} FCFA`);
+  const text = [
+    `*${currentSite()?.nom || "Maquis"}*`,
+    `Facture ${factureNumber} du ${formatDateDdMmYyyy(date)}`,
+    `Client : ${client || "Client comptoir"}`,
+    "",
+    whatsappLinesText(lignes),
+    "",
+    `*Total : ${fmt(orderTotal({ lignes }))} FCFA*`,
+    ...paiements,
+    ...(debiteur ? [`Débiteur : ${debiteur}`] : []),
+    "",
+    "Merci pour votre visite.",
+  ].join("\n");
+  openWhatsappShare("Envoyer la facture", debiteur || client, text);
 }
 
 async function printInvoice(factureNumber) {
@@ -24107,6 +24300,13 @@ function attachEvents() {
     const inc = e.target.closest(".sr-inc");
     if (inc) { srUpdateQty(inc.dataset.srArticle, Number(inc.dataset.srPack), +1); return; }
   });
+  document.getElementById("sr-menu")?.addEventListener("input", (e) => {
+    const input = e.target.closest(".sr-qty-input");
+    // Plafonne dès la frappe, sans attendre la sortie du champ.
+    if (input && Number(input.value) > Number(input.max)) {
+      srSetQty(input.dataset.srArticle, Number(input.dataset.srPack), Number(input.value));
+    }
+  });
   document.getElementById("sr-menu")?.addEventListener("change", (e) => {
     const input = e.target.closest(".sr-qty-input");
     if (input) srSetQty(input.dataset.srArticle, Number(input.dataset.srPack), Number(input.value));
@@ -24502,6 +24702,16 @@ document.getElementById("fab-btn").addEventListener("click", () => {
   document.getElementById("s-price-location-value").addEventListener("input", commitStockPriceInput);
   document.getElementById("save-charge-btn").addEventListener("click", () => saveCharge().catch(handleApiError));
   document.getElementById("save-params-btn").addEventListener("click", () => saveParams().catch(handleApiError));
+  document.getElementById("wa-share-phone")?.addEventListener("input", syncWhatsappShareLink);
+  document.getElementById("wa-share-text")?.addEventListener("input", syncWhatsappShareLink);
+  document.getElementById("wa-share-send")?.addEventListener("click", (event) => {
+    if (!syncWhatsappShareLink()) {
+      event.preventDefault();
+      showToast("Numéro WhatsApp invalide.");
+      return;
+    }
+    window.setTimeout(() => closeModal("modal-wa-share"), 300);
+  });
   document.getElementById("wa-test-btn")?.addEventListener("click", () => testWhatsappNotification().catch(handleApiError));
   document.getElementById("p-email-daily-enabled")?.addEventListener("change", syncEmailDailyReportUi);
   document.querySelectorAll('input[name="p-email-daily-mode"]').forEach((el) => {
@@ -25208,6 +25418,16 @@ document.getElementById("fab-btn").addEventListener("click", () => {
     const printTicket = event.target.closest("[data-print-order]");
     if (printTicket) {
       printOrderTicket(Number(printTicket.dataset.printOrder));
+      return;
+    }
+    const waOrderBtn = event.target.closest("[data-wa-order]");
+    if (waOrderBtn) {
+      openWhatsappOrder(Number(waOrderBtn.dataset.waOrder));
+      return;
+    }
+    const waInvoiceBtn = event.target.closest("[data-wa-invoice]");
+    if (waInvoiceBtn) {
+      openWhatsappInvoice(waInvoiceBtn.dataset.waInvoice);
       return;
     }
     const printInvoiceBtn = event.target.closest("[data-print-invoice]");

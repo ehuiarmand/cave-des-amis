@@ -3366,6 +3366,26 @@
     </div>
   </div>
 
+  <div id="modal-wa-share" class="modal-overlay" aria-hidden="true">
+    <div class="modal" style="max-width:520px">
+      <div class="modal-handle"></div>
+      <h3 id="wa-share-title">Envoyer par WhatsApp</h3>
+      <div class="form-group">
+        <label for="wa-share-phone">Numéro WhatsApp du client (optionnel)</label>
+        <input id="wa-share-phone" type="tel" placeholder="0700000000 ou +2250700000000" autocomplete="off">
+        <p class="muted" style="font-size:0.78rem;margin:4px 0 0">Laissez vide pour choisir un contact dans WhatsApp.</p>
+      </div>
+      <div class="form-group">
+        <label for="wa-share-text">Message</label>
+        <textarea id="wa-share-text" rows="10"></textarea>
+      </div>
+      <div class="button-stack">
+        <a id="wa-share-send" class="btn btn-primary" href="https://wa.me/" target="_blank" rel="noopener noreferrer" style="text-align:center;text-decoration:none">Ouvrir WhatsApp</a>
+        <button type="button" class="btn btn-outline close-modal" data-close="modal-wa-share">Annuler</button>
+      </div>
+    </div>
+  </div>
+
   <div id="modal-credit-detail" class="modal-overlay" aria-hidden="true">
     <div class="modal" style="max-width:900px">
       <div class="modal-handle"></div>
@@ -3404,7 +3424,7 @@
   <script src="./cave-components.js"></script>
   <script src="./cave-extras.js"></script>
   <script src="./cave-order-pad.js"></script>
-  <script src="./app-orders.js?v=430"></script>
+  <script src="./app-orders.js?v=434"></script>
   <script src="./restaurant-module.js"></script>
 </body>
 </html>
