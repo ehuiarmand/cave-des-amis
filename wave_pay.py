@@ -205,6 +205,14 @@ def retrieve_checkout_session(site_id: str, session_id: str) -> dict[str, Any]:
     return _api_call(site_id, "GET", f"/v1/checkout/sessions/{safe}")
 
 
+def expire_checkout_session(site_id: str, session_id: str) -> None:
+    """Ferme une session ouverte chez Wave (échoue si elle a déjà été payée)."""
+    safe = "".join(ch for ch in str(session_id) if ch.isalnum() or ch in "-_")
+    if not safe:
+        raise WaveError("Session Wave invalide.", "invalid-id")
+    _api_call(site_id, "POST", f"/v1/checkout/sessions/{safe}/expire")
+
+
 def _parse_iso(value: Any) -> float:
     try:
         return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
@@ -342,8 +350,15 @@ class WavePaymentStore:
                 k for k, v in self._data["sessions"].items()
                 if v.get("siteId") == site_id and int(v.get("orderId") or -1) == order_id
                 and v.get("paymentStatus") not in ("succeeded", "cancelled")
-                and v.get("checkoutStatus") == "open"
+                and v.get("checkoutStatus") != "expired"
             ]
+
+    def mark_expired(self, session_id: str) -> None:
+        with self._lock:
+            rec = self._data["sessions"].get(session_id)
+            if rec is not None and rec.get("paymentStatus") != "succeeded":
+                rec["checkoutStatus"] = "expired"
+                self._save()
 
     def order_summary(self, site_id: str, order_id: int) -> dict[str, Any]:
         return self.site_summaries(site_id).get(order_id) or {"paidAmount": 0, "payments": []}

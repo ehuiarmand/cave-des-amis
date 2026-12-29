@@ -6057,6 +6057,8 @@ CREATE TABLE IF NOT EXISTS casier_mouvements_archive (row_id BIGSERIAL PRIMARY K
 store = DataStore(DATA_FILE)
 # Registre des paiements Wave, séparé de data.json (cf. wave_pay.py).
 wave_store = wave_pay.WavePaymentStore(Path(os.environ.get("MAQUIS_WAVE_STORE", "").strip() or (BASE_DIR / "wave_payments.json")))
+# Une seule création de demande à la fois : deux clics simultanés ne doivent pas ouvrir deux paiements.
+wave_checkout_lock = threading.Lock()
 sessions = SessionManager(absolute_seconds=SESSION_ABSOLUTE_SECONDS, idle_seconds=SESSION_IDLE_SECONDS)
 
 
@@ -7646,6 +7648,17 @@ class AppHandler(BaseHTTPRequestHandler):
             return None, "Paiement Wave indisponible."
         if ctx.get("paid"):
             return None, "Cette commande est déjà réglée."
+        with wave_checkout_lock:
+            return self._wave_start_checkout_locked(site_id, order_id, ctx, success_url, error_url)
+
+    def _wave_start_checkout_locked(
+        self, site_id: str, order_id: int, ctx: dict[str, Any], success_url: str, error_url: str
+    ) -> tuple[str | None, str | None]:
+        # Un paiement a pu aboutir sans que le webhook arrive : sans relecture, on redemanderait
+        # le montant déjà payé. Si Wave ne répond pas, on refuse plutôt que risquer un double débit.
+        unverifiable = "Impossible de vérifier le paiement Wave précédent. Réessayez ou payez au serveur."
+        if not self.wave_sync_sessions(site_id, order_id):
+            return None, unverifiable
         already = int(wave_store.order_summary(site_id, order_id).get("paidAmount") or 0)
         remaining = int(round(float(ctx.get("total") or 0))) - already
         if remaining <= 0:
@@ -7654,6 +7667,14 @@ class AppHandler(BaseHTTPRequestHandler):
         reuse = wave_store.reusable_session(site_id, order_id, amount)
         if reuse:
             return reuse["launchUrl"], None
+        # Montant changé : ferme les anciennes demandes, sinon le client pourrait payer les deux.
+        for session_id in wave_store.open_sessions_for_order(site_id, order_id):
+            try:
+                wave_pay.expire_checkout_session(site_id, session_id)
+            except wave_pay.WaveError as exc:
+                audit_log("wave_expire_failed", {"siteId": site_id, "orderId": order_id, "sessionId": session_id, "code": exc.code, "status": exc.status})
+                return None, unverifiable
+            wave_store.mark_expired(session_id)
         reference = f"{site_id}:{order_id}:{secrets.token_hex(4)}"
         try:
             session = wave_pay.create_checkout_session(site_id, amount, reference, success_url, error_url)
@@ -7670,14 +7691,23 @@ class AppHandler(BaseHTTPRequestHandler):
             return
         if not public_order_rate_limit_check(self.client_ip()):
             return
-        for session_id in wave_store.open_sessions_for_order(site_id, order_id)[:3]:
+        self.wave_sync_sessions(site_id, order_id)
+
+    def wave_sync_sessions(self, site_id: str, order_id: int) -> bool:
+        """Relit chaque session non soldée. False si l'état d'au moins une n'a pas pu être vérifié."""
+        verified = True
+        for session_id in wave_store.open_sessions_for_order(site_id, order_id):
             try:
                 session = wave_pay.retrieve_checkout_session(site_id, session_id)
             except wave_pay.WaveError:
+                verified = False
                 continue
             rec, became_paid = wave_store.apply_session_update(session)
+            if rec is None:
+                verified = False
             if rec and became_paid:
                 audit_log("wave_payment_succeeded", {"source": "reconcile", "siteId": site_id, "orderId": order_id, "amount": rec["amount"], "sessionId": session_id, "transactionId": rec.get("transactionId")})
+        return verified
 
     def send_html(self, status: HTTPStatus, html: str) -> None:
         """Envoie une page HTML autonome (pages de verification publique, sans app shell)."""

@@ -213,5 +213,78 @@ class HttpTests(unittest.TestCase):
         self.assertTrue(json.loads(data).get("duplicate"))
 
 
+class DoublePaymentTests(unittest.TestCase):
+    """Le paiement précédent est relu chez Wave avant toute nouvelle demande."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.remote = {}
+        self.down = False
+        self.expired = []
+
+        def create(site_id, amount, ref, success_url, error_url):
+            sid = f"cos-{len(self.remote) + 1}"
+            self.remote[sid] = fake_session(session_id=sid, amount=amount, ref=ref)
+            return dict(self.remote[sid])
+
+        def retrieve(site_id, sid):
+            if self.down:
+                raise wave_pay.WaveError("x", "network")
+            return dict(self.remote[sid])
+
+        def expire(site_id, sid):
+            if self.remote[sid]["payment_status"] == "succeeded":
+                raise wave_pay.WaveError("x", "", 409)
+            self.expired.append(sid)
+
+        for p in (
+            mock.patch.dict(os.environ, {"WAVE_API_KEY": "k", "WAVE_PUBLIC_BASE_URL": "https://maquis.example"}),
+            mock.patch.object(server, "wave_store", wave_pay.WavePaymentStore(Path(self.tmp.name) / "w.json")),
+            mock.patch.object(server, "audit_log"),
+            mock.patch.object(wave_pay, "create_checkout_session", side_effect=create),
+            mock.patch.object(wave_pay, "retrieve_checkout_session", side_effect=retrieve),
+            mock.patch.object(wave_pay, "expire_checkout_session", side_effect=expire),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(self.tmp.cleanup)
+        self.handler = server.AppHandler.__new__(server.AppHandler)
+        self.handler.client_ip = lambda: "127.0.0.1"
+
+    def start(self, total):
+        return self.handler.wave_start_checkout(SITE, 7, {"total": total, "paid": False}, "s", "e")
+
+    def pay(self, sid):
+        self.remote[sid].update(checkout_status="complete", payment_status="succeeded")
+
+    def test_missed_webhook_only_asks_for_the_rest(self):
+        self.assertIsNone(self.start(2000)[1])
+        self.pay("cos-1")
+        self.assertIsNone(self.start(3000)[1])
+        self.assertEqual(self.remote["cos-2"]["amount"], "1000")
+
+    def test_already_fully_paid(self):
+        self.start(2000)
+        self.pay("cos-1")
+        url, error = self.start(2000)
+        self.assertIsNone(url)
+        self.assertIn("déjà payée", error)
+
+    def test_refuses_when_wave_unreachable(self):
+        self.start(2000)
+        self.down = True
+        url, error = self.start(3000)
+        self.assertIsNone(url)
+        self.assertTrue(error)
+        self.assertEqual(len(self.remote), 1)
+
+    def test_old_request_closed_when_amount_changes(self):
+        self.start(2000)
+        self.assertIsNone(self.start(3000)[1])
+        self.assertEqual(self.expired, ["cos-1"])
+        self.assertEqual(self.start(3000)[0], self.start(3000)[0])
+        self.assertEqual(len(self.remote), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

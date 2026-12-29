@@ -10772,11 +10772,11 @@ let wavePaymentsByOrder = {};
 let wavePaymentsFetchedAt = 0;
 let wavePaymentsSiteId = "";
 
-function refreshWavePayments() {
+function refreshWavePayments({ force = false } = {}) {
   const siteId = currentSiteId();
   if (!siteId || !sessionUser) return;
   const now = Date.now();
-  if (siteId === wavePaymentsSiteId && now - wavePaymentsFetchedAt < 20000) return;
+  if (!force && siteId === wavePaymentsSiteId && now - wavePaymentsFetchedAt < 20000) return;
   if (siteId !== wavePaymentsSiteId) wavePaymentsByOrder = {};
   wavePaymentsFetchedAt = now;
   wavePaymentsSiteId = siteId;
@@ -10789,6 +10789,12 @@ function refreshWavePayments() {
       if (document.getElementById("orders-management-table")) renderOrdersManagement();
     })
     .catch(() => {});
+}
+
+/** Part de la commande déjà payée par Wave (confirmée par le serveur). */
+function waveAmountDue(order, orderTotal) {
+  const paid = Number(wavePaymentsByOrder[String(order?.id)]?.paidAmount) || 0;
+  return Math.max(0, Math.min(paid, Math.round(orderTotal)));
 }
 
 function waveBadgeHtml(order) {
@@ -18156,6 +18162,13 @@ async function finalizeOrder(orderId = activeOrderId) {
     showToast(paymentMix.error);
     return;
   }
+  const wavePaid = waveAmountDue(order, orderTotal);
+  const waveEntered = paymentMix.details
+    .filter((item) => item.method === "Wave")
+    .reduce((sum, item) => sum + item.amount, 0);
+  if (waveEntered < wavePaid && !window.confirm(
+    `Attention : ${fmt(wavePaid)} FCFA ont déjà été payés par Wave pour cette commande, mais vous encaissez ${fmt(waveEntered)} FCFA en Wave.\n\nLa caisse risque d'être fausse. Encaisser quand même ?`,
+  )) return;
   const siteId = order.siteId || currentSiteId();
   const neededByArticle = {};
   for (const line of order.lignes) {
@@ -18417,6 +18430,13 @@ function openFinalizeDialog(orderId = activeOrderId) {
   document.getElementById("pay-mix-preview").textContent = "0 FCFA";
   const resteEl = document.getElementById("pay-reste-preview");
   if (resteEl) { resteEl.textContent = `Reste ${fmt(orderTotal)} FCFA`; resteEl.style.color = "#ff8e82"; }
+  const wavePaid = waveAmountDue(order, orderTotal);
+  if (wavePaid > 0) {
+    const waveInput = document.getElementById("pay-wave");
+    waveInput.value = String(wavePaid);
+    waveInput.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+  refreshWavePayments({ force: true });
   openModal("modal-finalize");
 }
 
