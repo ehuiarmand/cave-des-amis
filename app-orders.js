@@ -2723,11 +2723,10 @@ function clampDraftCasesToAvailable(brasserie, cap) {
 }
 
 function reserveEmptyCasiersForPurchaseOrder(po) {
-  if (!po) return 0;
+  if (!po) return;
   const siteId = po.siteId || currentSiteId();
   /** besoin cumulé par ``article::cap`` : sépare BOCK 50 de VIN 100 même si les deux sont B12. */
   const buckets = {};
-  const bucketLabel = {};
   const bucketBrasserie = {};
   for (const l of po.lines || []) {
     const it = stockItemForArticle(l.article);
@@ -2737,10 +2736,8 @@ function reserveEmptyCasiersForPurchaseOrder(po) {
     const artKey = String(l.article || "").toLowerCase().trim();
     const k = `${artKey}::${cap}`;
     buckets[k] = (buckets[k] || 0) + Math.max(0, Number(l.cases) || 0);
-    bucketLabel[k] = l.article || br;
     bucketBrasserie[k] = brasserieMatchKey(br);
   }
-  let autoCreated = 0;
   const ts = new Date().toISOString();
   Object.entries(buckets).forEach(([k, neededRaw]) => {
     const sep = k.lastIndexOf("::");
@@ -2750,49 +2747,19 @@ function reserveEmptyCasiersForPurchaseOrder(po) {
     const needed = Math.max(0, Math.ceil((Number(neededRaw) || 0) - 1e-9));
     const candidates = casiersForSite()
       .filter((c) => rowMatchesSite(c, siteId, multiSiteActive()))
-      .filter((c) => {
-        // Casier article-spécifique : correspond exactement à l'article commandé.
-        const stockIt = stockItemForArticle(c.article);
-        if (stockIt) return String(c.article || "").toLowerCase().trim() === artKey;
-        // Casier générique brasserie : peut servir n'importe quel article de cette brasserie.
-        return casierBrasserieKey(c) === brK;
-      })
+      // Même brasserie + même format : les casiers vides sont interchangeables.
+      .filter((c) => casierBrasserieKey(c) === brK)
       .filter((c) => Math.max(1, Number(c.capacite) || 24) === cap)
       .filter((c) => casierIsAvailableEmptyForOrder(c))
-      .sort((a, b) => String(a.code || "").localeCompare(String(b.code || ""), "fr"));
-    // Créer automatiquement les casiers vides manquants sans bloquer la commande.
-    const missing = needed - candidates.length;
-    if (missing > 0) {
-      const brShow = bucketLabel[k];
-      for (let i = 0; i < missing; i++) {
-        const code = nextCasierCode();
-        const newCasier = {
-          id: state.nextId.casier++,
-          siteId,
-          code,
-          article: brShow,
-          capacite: cap,
-          quantiteActuelle: 0,
-          bouteillesVides: 0,
-          emplacement: "À retourner",
-          statut: "vide",
-          createdAt: ts,
-          createdBy: sessionUser || "system",
-          lastMoveAt: ts,
-          lastMoveBy: sessionUser || "system",
-          autoCreatedForPoId: po.id,
-        };
-        state.casiers.push(newCasier);
-        candidates.push(newCasier);
-        autoCreated++;
-      }
-    }
+      .sort((a, b) => {
+        const same = (c) => (String(c.article || "").toLowerCase().trim() === artKey ? 0 : 1);
+        return same(a) - same(b) || (Number(b.bouteillesVides) || 0) - (Number(a.bouteillesVides) || 0);
+      });
     candidates.slice(0, needed).forEach((c) => {
       c.reservedByPoId = po.id;
       c.reservedAt = ts;
     });
   });
-  return autoCreated;
 }
 
 function releaseReservedCasiersForPurchaseOrder(poId) {
@@ -6604,7 +6571,7 @@ function setStockSubTab(tab) {
     else if (isAchats) { initPurchasePeriodDom(); renderPurchaseOrders(); }
     else if (isCreanciers) renderCreanciers();
     else if (isMouvements) renderStockMovements();
-    else if (isCasiers) { renderCasiers(); syncCasiersManquants({ silent: true }).then((n) => { if (n > 0) renderCasiers(); }).catch(() => {}); }
+    else if (isCasiers) renderCasiers();
   }
   syncFabLabelForStockPage();
 }
@@ -6751,13 +6718,10 @@ function renderCasiers() {
   let totalLotsTous = 0, totalLotsConsignes = 0, nbAlerte = 0, nbEpuise = 0;
   let html = `<div style="display:flex;gap:8px;justify-content:flex-end;margin-bottom:14px;flex-wrap:wrap">
     <button type="button" class="purge-casiers-btn" style="background:#e53935;color:#fff;border:none;padding:7px 16px;border-radius:8px;font-size:0.82rem;cursor:pointer;font-weight:600;letter-spacing:0.01em">
-      🗑 Purger casiers vides retournés
+      🗑 Supprimer casiers sans bouteille
     </button>
-    <button type="button" class="sync-casiers-manquants-btn" style="background:#2e7d32;color:#fff;border:none;padding:7px 16px;border-radius:8px;font-size:0.82rem;cursor:pointer;font-weight:600;letter-spacing:0.01em">
-      + Compléter casiers manquants
-    </button>
-    <button type="button" class="sync-casiers-btn" style="background:#1565c0;color:#fff;border:none;padding:7px 16px;border-radius:8px;font-size:0.82rem;cursor:pointer;font-weight:600;letter-spacing:0.01em">
-      ⟳ Recréer tout depuis stock
+    <button type="button" class="casier-comptage-btn" style="background:#1565c0;color:#fff;border:none;padding:7px 16px;border-radius:8px;font-size:0.82rem;cursor:pointer;font-weight:600;letter-spacing:0.01em">
+      ✓ Comptage physique
     </button>
   </div>`;
   Object.entries(byBrasserie).sort(([a], [b]) => a.localeCompare(b, "fr")).forEach(([brasserie, byCaseSize]) => {
@@ -6828,7 +6792,14 @@ function renderCasiers() {
     });
     html += "</div>";
   });
-  container.innerHTML = _renderPhysicalCasiersSection(allCasiers) + casiersResume + html;
+  const ecarts = allCasiers.length ? casierEcarts() : [];
+  const alerteEcart = ecarts.length
+    ? `<div role="alert" style="margin-bottom:14px;padding:12px 14px;border-radius:10px;border:1.5px solid #e65100;background:#fff3e0;color:#7a3300;font-size:0.85rem">
+        <strong>${fmt(ecarts.length)} article(s) : les casiers ne correspondent pas au stock.</strong> Comptez vos casiers puis cliquez « Comptage physique ».
+        <ul style="margin:6px 0 0 18px">${ecarts.slice(0, 8).map((l) => `<li>${escapeHtml(l.article)} B${fmt(l.cap)} : ${fmt(l.pleines)} dans les casiers, ${fmt(l.stock)} en stock</li>`).join("")}${ecarts.length > 8 ? "<li>…</li>" : ""}</ul>
+      </div>`
+    : "";
+  container.innerHTML = alerteEcart + _renderPhysicalCasiersSection(allCasiers) + casiersResume + html;
   const kpiTotal = document.getElementById("casiers-kpi-total");
   const kpiConsignes = document.getElementById("casiers-kpi-consignes");
   const kpiAlerte = document.getElementById("casiers-kpi-alerte");
@@ -12389,22 +12360,12 @@ async function confirmReplaceVente(newArticleName) {
   if (oldStockItem) {
     oldStockItem.sorties = Math.max(0, (Number(oldStockItem.sorties) || 0) - oldBottles);
     restorePhysicalStock(oldStockItem, oldBottles);
-    restoreArticleCasiers(oldStockItem.article, oldBottles, {
-      motif: "correction",
-      commentaire: `Remplacement article · ${vente.factureNumber || ""}`,
-      factureNumber: vente.factureNumber || "",
-    });
   }
   // Consommer le stock du nouvel article (nouvelle quantite)
   newStockItem.sorties = (Number(newStockItem.sorties) || 0) + newBottles;
   newStockItem.lastSortieAt = new Date().toISOString();
   newStockItem.lastSortieBy = sessionUser || "-";
   consumePhysicalStock(newStockItem, newBottles);
-  drainArticleCasiers(newStockItem.article, newBottles, {
-    motif: "correction",
-    commentaire: `Remplacement article · ${vente.factureNumber || ""}`,
-    factureNumber: vente.factureNumber || "",
-  });
   // Mettre a jour la vente (catalogue + montant encaisse alignes)
   vente.article = newProduct.article;
   vente.cat = newProduct.cat || vente.cat;
@@ -14145,11 +14106,6 @@ async function deleteFactureDoublon(factureNum, ventes) {
     if (bottles <= 0) return;
     stockItem.sorties = Math.max(0, (Number(stockItem.sorties) || 0) - bottles);
     restorePhysicalStock(stockItem, bottles);
-    restoreArticleCasiers(stockItem.article, bottles, {
-      motif: "annulation_vente",
-      commentaire: `Suppression doublon ${factureNum}`,
-      factureNumber: factureNum,
-    });
   });
   const ids = new Set(ventes.map((v) => v.id));
   state.ventes = (state.ventes || []).filter((v) => !ids.has(v.id));
@@ -14454,10 +14410,8 @@ async function applyQtyCorrection(factureNum, originalVentes) {
     entry.sorties = Math.max(0, (Number(entry.sorties) || 0) + deltaBottles);
     if (deltaBottles > 0) {
       consumePhysicalStock(entry, deltaBottles);
-      drainArticleCasiers(entry.article, deltaBottles, { motif: "correction", commentaire: `Correction qté ${factureNum}` });
     } else {
       restorePhysicalStock(entry, -deltaBottles);
-      restoreArticleCasiers(entry.article, -deltaBottles, { motif: "correction", commentaire: `Correction qté ${factureNum}` });
     }
   });
 
@@ -14522,14 +14476,12 @@ async function applyArticleCorrection(factureNum, originalVentes) {
         const oldBottles = qty * wantedPack;
         oldItem.sorties = Math.max(0, (Number(oldItem.sorties) || 0) - oldBottles);
         restorePhysicalStock(oldItem, oldBottles);
-        restoreArticleCasiers(oldItem.article, oldBottles, { motif: "correction", commentaire: `Correction article ${factureNum} : → ${newArticle}` });
       }
 
       if (newItem) {
         const newBottles = qty * wantedPack;
         newItem.sorties = (Number(newItem.sorties) || 0) + newBottles;
         consumePhysicalStock(newItem, newBottles);
-        drainArticleCasiers(newItem.article, newBottles, { motif: "correction", commentaire: `Correction article ${factureNum} : ${oldArticle} →` });
       }
     });
 
@@ -15723,6 +15675,37 @@ function rememberStockQtyBase(rows) {
   });
 }
 
+/**
+ * Casiers : le serveur n'applique que l'écart entre `_casierBase` (dernier état
+ * reçu) et l'état envoyé. `_casierNew` signale une vraie création ; tout autre
+ * casier inconnu du serveur a été supprimé et ne doit pas être recréé.
+ */
+const casierQtyBase = new Map();
+
+function rememberCasierBase(rows) {
+  if (!Array.isArray(rows)) return;
+  rows.forEach((c) => {
+    if (!c || c.id == null || c._deleted) return;
+    casierQtyBase.set(String(c.id), {
+      q: Math.max(0, Number(c.quantiteActuelle) || 0),
+      v: Math.max(0, Number(c.bouteillesVides) || 0),
+    });
+  });
+}
+
+function withCasierBase(rows) {
+  return (rows || []).map((c) => {
+    if (!c || typeof c !== "object" || c._deleted) return c;
+    const base = casierQtyBase.get(String(c.id));
+    return base ? { ...c, _casierBase: { ...base } } : { ...c, _casierNew: true };
+  });
+}
+
+/** Id unique entre téléphones (colonne INTEGER côté PostgreSQL). */
+function newCasierRowId() {
+  return 1000000000 + Math.floor(Math.random() * 1100000000);
+}
+
 function withStockQtyBase(rows) {
   return (rows || []).map((item) => {
     if (!item || typeof item !== "object" || item._deleted || item._stockQtyAbsolute) return item;
@@ -15765,6 +15748,7 @@ function buildStatePutBody(overrides = {}) {
       if (Object.prototype.hasOwnProperty.call(body, key)) body[key] = applyPendingTombstones(key, body[key]);
     });
     if (Array.isArray(body.stock)) body.stock = withStockQtyBase(body.stock);
+  if (Array.isArray(body.casiers)) body.casiers = withCasierBase(body.casiers);
     return body;
   }
 
@@ -15785,6 +15769,7 @@ function buildStatePutBody(overrides = {}) {
     if (Object.prototype.hasOwnProperty.call(body, key)) body[key] = applyPendingTombstones(key, body[key]);
   });
   if (Array.isArray(body.stock)) body.stock = withStockQtyBase(body.stock);
+  if (Array.isArray(body.casiers)) body.casiers = withCasierBase(body.casiers);
   return body;
 }
 
@@ -15814,7 +15799,9 @@ function mergeStateFromServerResponse(incoming, previous, patchedKeys = null) {
   }
 
   const applyListKey = (key) => {
-    if (patchedKeys && !patchedKeys.has(key)) return;
+    // Stock et casiers bougent côté serveur après une vente ou une perte, même si le client ne les a pas envoyés.
+    const serverDriven = key === "stock" || key === "casiers" || key === "casierMouvements";
+    if (patchedKeys && !patchedKeys.has(key) && !serverDriven) return;
     const inc = incoming[key];
     if (!Array.isArray(inc)) return;
     const old = prev[key];
@@ -15823,7 +15810,7 @@ function mergeStateFromServerResponse(incoming, previous, patchedKeys = null) {
       return;
     }
     // Pour commandes : toujours appliquer le tableau serveur (même vide = suppression ok)
-    let arr = (key === "commandes" || inc.length > 0 || !Array.isArray(old) || old.length === 0) ? inc : old;
+    let arr = (key === "commandes" || key === "casiers" || inc.length > 0 || !Array.isArray(old) || old.length === 0) ? inc : old;
     // Dédupliquer les stockChecks par (siteId, date) : garder le plus récent
     if (key === "stockChecks" && arr.length > 1) {
       const seen = new Map();
@@ -15837,9 +15824,16 @@ function mergeStateFromServerResponse(incoming, previous, patchedKeys = null) {
     }
     out[key] = arr;
     if (key === "stock") rememberStockQtyBase(arr);
+    if (key === "casiers") rememberCasierBase(arr);
   };
 
   STATE_PUT_ROW_KEYS.forEach(applyListKey);
+  if (Array.isArray(incoming.casiersDelta)) {
+    const recus = new Map(incoming.casiersDelta.map((r) => [String(r.id), r]));
+    out.casiers = (out.casiers || []).filter((r) => !recus.has(String(r.id)))
+      .concat(incoming.casiersDelta.filter((r) => !r._deleted));
+    rememberCasierBase(incoming.casiersDelta);
+  }
 
   if (!patchedKeys || patchedKeys.has("pdjWorkDateBySite")) {
     if (incoming.pdjWorkDateBySite && typeof incoming.pdjWorkDateBySite === "object") {
@@ -17005,12 +16999,9 @@ async function savePurchaseOrder() {
     total,
   };
   rememberSupplierPrices(supplier, selectedLines);
-  // Réserver les casiers vides, en créant automatiquement les manquants.
-  const autoCreatedCasiers = reserveEmptyCasiersForPurchaseOrder(po);
+  // Réserver les casiers vides réellement présents.
+  reserveEmptyCasiersForPurchaseOrder(po);
   state.purchaseOrders = [po, ...(state.purchaseOrders || [])];
-  if (autoCreatedCasiers > 0) {
-    recordStaffAudit("create", "casier_auto", `Casiers auto-créés pour commande #${po.id}`, `${autoCreatedCasiers} casier(s) vide(s) créés automatiquement pour ${supplier}.`);
-  }
   recordStaffAudit(
     "create",
     "achat_fournisseur",
@@ -17023,9 +17014,7 @@ async function savePurchaseOrder() {
   populateSupplierList();
   renderPurchaseOrders();
   refreshCreanciersIfVisible();
-  const toastMsg = autoCreatedCasiers > 0
-    ? `Commande #${po.id} en attente (${autoCreatedCasiers} casier(s) vide(s) auto). Cliquez « Réceptionner » pour entrer en stock.`
-    : `Commande #${po.id} enregistrée (En attente). Cliquez « Réceptionner » pour ajouter au stock.`;
+  const toastMsg = `Commande #${po.id} enregistrée (En attente). Cliquez « Réceptionner » pour ajouter au stock.`;
   showToast(toastMsg);
   const listEl = document.getElementById("purchase-list");
   if (listEl) listEl.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -17198,6 +17187,13 @@ async function applyPurchaseReceipt(po, linesReceived, opts = {}) {
   const rangerCasiers = opts.rangerCasiers !== false;
   const receivedTotal = Math.round(linesReceived.reduce((sum, l) => sum + (Number(l.amount) || 0), 0));
   if (!linesReceived.length || receivedTotal <= 0) return false;
+  const nbReserved = (state.casiers || []).filter(
+    (c) => c.siteId === siteId && Number(c.reservedByPoId) === Number(po.id) && !c.autoCreatedForPoId,
+  ).length;
+  const exchangeReserved = rangerCasiers && nbReserved > 0 && window.confirm(
+    `${fmt(nbReserved)} casier(s) vide(s) étaient préparés pour cette commande.\n\nLe livreur les a-t-il repris ?\n\n`
+    + `OK = repris (échangés contre les casiers livrés)\nAnnuler = ils sont toujours chez vous`,
+  );
 
   if (purchaseReceiptNeedsSnapshot(po.lines, linesReceived)) {
     po.linesOrderedSnapshot = JSON.parse(JSON.stringify(po.lines || []));
@@ -17289,71 +17285,45 @@ async function applyPurchaseReceipt(po, linesReceived, opts = {}) {
 
     if (rangerCasiers && lotType(item) === "casier") {
       let remaining = bottles;
-      const partials = (state.casiers || [])
-        .filter((c) => c.siteId === siteId && String(c.article || "").toLowerCase() === String(item.article || "").toLowerCase())
-        .filter((c) => (Number(c.bouteillesVides) || 0) === 0 && (Number(c.quantiteActuelle) || 0) < (Number(c.capacite) || 0))
-        .sort((a, b) => (Number(b.quantiteActuelle) || 0) - (Number(a.quantiteActuelle) || 0));
-      partials.forEach((c) => {
+      // Le livreur reprend un casier vide et en laisse un plein : même emplacement, même code.
+      const articleKey = String(item.article || "").toLowerCase();
+      const swappable = (state.casiers || [])
+        .filter((c) => c.siteId === siteId
+          && Number(c.reservedByPoId) === Number(po.id)
+          && (Number(c.quantiteActuelle) || 0) === 0
+          && Math.max(1, Number(c.capacite) || 24) === cs
+          && casierBrasserieKey(c) === brasserieMatchKey(normalizeBrasserieName(item.brasserie || ""))
+          && (c.autoCreatedForPoId || exchangeReserved))
+        .sort((a, b) => Number(String(b.article || "").toLowerCase() === articleKey) - Number(String(a.article || "").toLowerCase() === articleKey));
+      swappable.forEach((c) => {
         if (remaining <= 0) return;
-        const cap = Math.max(1, Number(c.capacite) || 1);
-        const cur = Math.max(0, Number(c.quantiteActuelle) || 0);
-        const free = cap - cur;
-        if (free <= 0) return;
-        const add = Math.min(free, remaining);
-        c.quantiteActuelle = cur + add;
-        recomputeCasierStatus(c);
-        c.lastMoveAt = new Date().toISOString();
-        c.lastMoveBy = sessionUser || "system";
+        const nowIso = new Date().toISOString();
+        const vides = Math.max(0, Number(c.bouteillesVides) || 0);
+        const fill = Math.min(cs, remaining);
+        const mvt = {
+          siteId, casierId: c.id, casierCode: c.code, article: item.article,
+          user: sessionUser || "system", role: currentRole || "-", date: po.date || today(),
+          createdAt: nowIso, purchaseOrderId: po.id,
+        };
+        if (vides > 0) {
+          state.casierMouvements.unshift({
+            ...mvt, id: newCasierRowId(), type: "retour_vide", quantite: vides, nbCasiers: 1,
+            source: "", motif: "retour_fournisseur", commentaire: `Échange à la livraison ${po.supplier || ""}`,
+          });
+        }
         state.casierMouvements.unshift({
-          id: state.nextId.casierMouvement++,
-          siteId,
-          casierId: c.id,
-          casierCode: c.code,
-          article: item.article,
-          type: "entree",
-          quantite: add,
-          source: "fournisseur",
-          motif: "",
-          commentaire: `Réception ${po.supplier || "fournisseur"}`,
-          user: sessionUser || "system",
-          role: currentRole || "-",
-          date: po.date || today(),
-          createdAt: new Date().toISOString(),
-          purchaseOrderId: po.id,
+          ...mvt, id: newCasierRowId(), type: "entree", quantite: fill,
+          source: "fournisseur", motif: "", commentaire: `Réception ${po.supplier || "fournisseur"}`,
         });
-        remaining -= add;
-        casiersUsed++;
-      });
-      // Réutiliser les casiers vides existants avant d'en créer de nouveaux
-      const vides = (state.casiers || [])
-        .filter((c) => c.siteId === siteId && String(c.article || "").toLowerCase() === String(item.article || "").toLowerCase())
-        .filter((c) => (Number(c.quantiteActuelle) || 0) === 0 && (Number(c.bouteillesVides) || 0) === 0)
-        .sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0));
-      vides.forEach((c) => {
-        if (remaining <= 0) return;
-        const cap = Math.max(1, Number(c.capacite) || cs);
-        const fill = Math.min(cap, remaining);
+        c.article = item.article;
         c.quantiteActuelle = fill;
+        c.bouteillesVides = 0;
+        delete c.reservedByPoId;
+        delete c.reservedAt;
+        delete c.autoCreatedForPoId;
         recomputeCasierStatus(c);
-        c.lastMoveAt = new Date().toISOString();
+        c.lastMoveAt = nowIso;
         c.lastMoveBy = sessionUser || "system";
-        state.casierMouvements.unshift({
-          id: state.nextId.casierMouvement++,
-          siteId,
-          casierId: c.id,
-          casierCode: c.code,
-          article: item.article,
-          type: "entree",
-          quantite: fill,
-          source: "fournisseur",
-          motif: "",
-          commentaire: `Réception ${po.supplier || "fournisseur"}`,
-          user: sessionUser || "system",
-          role: currentRole || "-",
-          date: po.date || today(),
-          createdAt: new Date().toISOString(),
-          purchaseOrderId: po.id,
-        });
         remaining -= fill;
         casiersUsed++;
       });
@@ -17361,7 +17331,7 @@ async function applyPurchaseReceipt(po, linesReceived, opts = {}) {
         const code = nextCasierCode();
         const fill = Math.min(cs, remaining);
         const newCasier = {
-          id: state.nextId.casier++,
+          id: newCasierRowId(),
           siteId,
           code,
           article: item.article,
@@ -17377,7 +17347,7 @@ async function applyPurchaseReceipt(po, linesReceived, opts = {}) {
         };
         state.casiers.push(newCasier);
         state.casierMouvements.unshift({
-          id: state.nextId.casierMouvement++,
+          id: newCasierRowId(),
           siteId,
           casierId: newCasier.id,
           casierCode: newCasier.code,
@@ -18334,7 +18304,6 @@ async function finalizeOrder(orderId = activeOrderId) {
         stockItem.lastSortieAt = new Date().toISOString();
         stockItem.lastSortieBy = sessionUser || "Serveur";
         consumePhysicalStock(stockItem, bottles);
-        drainArticleCasiers(stockItem.article, bottles, { motif: "vente", commentaire: `Facture ${factureNumber}`, factureNumber });
         const saleDate = venteDate;
         const promoForLine = activePromotion(stockItem, saleDate);
         if (promoForLine && promoForLine.stockPromoRestant != null) {
@@ -20335,6 +20304,7 @@ async function restoreFromJson() {
   try {
     state = await apiRequest(API.restoreFromJson, { method: "POST", body: JSON.stringify({}) });
     rememberStockQtyBase(state?.stock);
+    rememberCasierBase(state?.casiers);
     renderTopbar();
     renderSiteSwitcher();
     renderHero();
@@ -20375,6 +20345,7 @@ async function refreshRestoreBackupUi() {
       const stateUrl = `${API.state}?_=${Date.now()}`;
       state = await apiRequest(stateUrl, { cache: "no-store" });
       rememberStockQtyBase(state?.stock);
+      rememberCasierBase(state?.casiers);
       data = state.adminBackups;
       if (data) fallbackFromState = true;
     } catch (_) {
@@ -20462,9 +20433,10 @@ async function restoreFullFromBackup() {
   try {
     state = await apiRequest(API.restoreFromBackup, { method: "POST", body: JSON.stringify({ backupFile }) });
     rememberStockQtyBase(state?.stock);
+    rememberCasierBase(state?.casiers);
     allowedSiteIds = state.allowedSiteIds || allowedSiteIds;
     globalSuperadmin = state.globalSuperadmin;
-    await bootstrapAuthenticatedApp({ skipCasierLsRestore: true });
+    await bootstrapAuthenticatedApp();
     lsSaveCasiers();
     showToast(`Restauration complete depuis ${backupFile}. Rechargez la page si besoin.`);
   } catch (error) {
@@ -20500,7 +20472,7 @@ async function restoreSelectedSiteFromBackup() {
   try {
     await apiRequest(API.restoreSiteFromBackup, { method: "POST", body: JSON.stringify({ backupFile, siteId }) });
     activeOrderId = null;
-    await bootstrapAuthenticatedApp({ skipCasierLsRestore: true });
+    await bootstrapAuthenticatedApp();
     lsSaveCasiers();
     showToast(`Maquis "${site.nom}" restaure depuis ${backupFile}.`);
   } catch (error) {
@@ -21780,12 +21752,6 @@ async function deleteFinalSale(id) {
       if (bottles > 0) {
         stockItem.sorties = Math.max(0, (Number(stockItem.sorties) || 0) - bottles);
         restorePhysicalStock(stockItem, bottles);
-        // Restituer aussi les casiers physiques drainés lors de l'encaissement.
-        restoreArticleCasiers(stockItem.article, bottles, {
-          motif: "annulation_vente",
-          commentaire: `Annulation facture ${vente.factureNumber || "#" + id}`,
-          factureNumber: vente.factureNumber || "",
-        });
       }
     }
   }
@@ -22231,29 +22197,6 @@ function lsSaveCasiers() {
   } catch (e) { /* quota plein ou mode privé */ }
 }
 
-function lsRestoreCasiers() {
-  try {
-    if (!state.nextId) state.nextId = {};
-    const rawC = localStorage.getItem(LS_CASIERS_KEY);
-    const rawM = localStorage.getItem(LS_CASIER_MVT_KEY);
-    if (rawC) {
-      const list = JSON.parse(rawC);
-      if (Array.isArray(list) && list.length) {
-        state.casiers = list;
-        const maxId = list.reduce((m, c) => Math.max(m, Number(c.id) || 0), 0);
-        if (!state.nextId.casier || state.nextId.casier <= maxId) state.nextId.casier = maxId + 1;
-      }
-    }
-    if (rawM) {
-      const list = JSON.parse(rawM);
-      if (Array.isArray(list) && list.length) {
-        state.casierMouvements = list;
-        const maxId = list.reduce((m, c) => Math.max(m, Number(c.id) || 0), 0);
-        if (!state.nextId.casierMouvement || state.nextId.casierMouvement <= maxId) state.nextId.casierMouvement = maxId + 1;
-      }
-    }
-  } catch (e) { /* localStorage corrompu */ }
-}
 
 let casierPhysFilters = { article: "", emplacement: "", statut: "all" };
 let casierPhysMvtUi = { dateFrom: "", dateTo: "", user: "", page: 1, pageSize: 50 };
@@ -22312,7 +22255,7 @@ function exportCasierPhysMouvementsCsv() {
     formatDateDdMmYyyy(m.date || (m.createdAt || "").slice(0, 10)),
     m.casierCode || "",
     m.article || "",
-    m.type === "retour_vide" ? "Retour vides" : m.type === "sortie" ? "Sortie" : "Entree",
+    casierMvtLabel(m.type),
     m.type === "retour_vide" && m.nbCasiers ? `${m.nbCasiers} cas. (${m.quantite} btl)` : String(m.quantite ?? ""),
     m.type === "retour_vide" ? (m.commentaire || "retour fournisseur") : m.type === "sortie" ? (m.motif || "") : (m.source || ""),
     m.commentaire || "",
@@ -22426,16 +22369,30 @@ function recomputeCasierStatus(casier) {
   const cap = Math.max(1, Number(casier.capacite) || 1);
   const qty = Math.max(0, Number(casier.quantiteActuelle) || 0);
   // Garantir que bouteillesVides ne dépasse jamais la capacité
-  casier.bouteillesVides = Math.min(Math.max(0, Number(casier.bouteillesVides) || 0), cap);
+  casier.bouteillesVides = Math.min(Math.max(0, Number(casier.bouteillesVides) || 0), Math.max(0, cap - qty));
   if (qty >= cap) {
     casier.statut = "plein";
   } else if (qty > 0) {
     casier.statut = "partiel";
   } else {
     // qty = 0 : conserver "retourne" si déjà positionné (casier rendu au fournisseur)
-    if (String(casier.statut || "").toLowerCase() !== "retourne") casier.statut = "vide";
+    if (casier.bouteillesVides > 0 || String(casier.statut || "").toLowerCase() !== "retourne") casier.statut = "vide";
   }
   return casier;
+}
+
+const CASIER_MVT_LABELS = {
+  entree: ["Entrée", "green"], sortie: ["Sortie", "red"], retour_vide: ["Retour vides", "amber"],
+  collecte_vide: ["Vides collectés", "amber"], frigo: ["Vers frigo", "gray"], comptage: ["Comptage", "gray"],
+};
+
+function casierMvtLabel(type) {
+  return (CASIER_MVT_LABELS[type] || CASIER_MVT_LABELS.entree)[0];
+}
+
+function casierMvtBadge(type) {
+  const [label, color] = CASIER_MVT_LABELS[type] || CASIER_MVT_LABELS.entree;
+  return `<span class="badge badge-${color}">${label}</span>`;
 }
 
 function casierStatutBadge(casier) {
@@ -22490,268 +22447,9 @@ function casiersForBrasserie(brasserie, siteId = currentSiteId()) {
 }
 
 
-function drainArticleCasiers(article, bottles, opts = {}) {
-  if (!article || bottles <= 0) return;
-  const siteId = currentSiteId();
-  state.casiers = state.casiers || [];
-  state.casierMouvements = state.casierMouvements || [];
-  state.nextId = state.nextId || {};
-  if (!state.nextId.casierMouvement || Number.isNaN(Number(state.nextId.casierMouvement))) state.nextId.casierMouvement = 1;
-  const artNorm = String(article || "").toLowerCase();
-  const stockIt = stockItemForArticle(article);
-  const brasNorm = normalizeBrasserieName(stockIt?.brasserie).toLowerCase();
-  const matching = state.casiers
-    .filter((c) => {
-      if (c.siteId !== siteId || (Number(c.quantiteActuelle) || 0) <= 0) return false;
-      const cn = String(c.article || "").toLowerCase();
-      return cn === artNorm || (brasNorm && cn === brasNorm);
-    })
-    .sort((a, b) => (Number(a.quantiteActuelle) || 0) - (Number(b.quantiteActuelle) || 0));
-  let remaining = bottles;
-  const now = new Date().toISOString();
-  for (const c of matching) {
-    if (remaining <= 0) break;
-    const cur = Math.max(0, Number(c.quantiteActuelle) || 0);
-    const take = Math.min(cur, remaining);
-    if (take <= 0) continue;
-    const cap = Math.max(1, Number(c.capacite) || 24);
-    c.quantiteActuelle = cur - take;
-    recomputeCasierStatus(c);
-    distributeVidesEnCasiers(c.article, cap, take, now, opts);
-    c.lastMoveAt = now;
-    c.lastMoveBy = sessionUser || "system";
-    state.casierMouvements.unshift({
-      id: state.nextId.casierMouvement++,
-      siteId,
-      casierId: c.id,
-      casierCode: c.code,
-      article: c.article,
-      type: "sortie",
-      quantite: take,
-      source: "",
-      motif: opts.motif || "vente",
-      commentaire: opts.commentaire || "",
-      factureNumber: opts.factureNumber || "",
-      user: sessionUser || "system",
-      role: currentRole || "-",
-      date: today(),
-      createdAt: now,
-    });
-    remaining -= take;
-  }
-  // Les bouteilles vides collectées pendant le drain peuvent compléter un casier :
-  // retour automatique au fournisseur, sans clic manuel sur « retourner le casier ».
-  autoReturnCompletedVideCasiers({ motif: "retour_auto" });
-}
 
-/**
- * Inverse de drainArticleCasiers : remet des bouteilles dans les casiers de l'article
- * (annulation / remplacement d'une vente). On consolide en remplissant d'abord les
- * casiers les plus remplis sans dépasser leur capacité, et on journalise un mouvement
- * "entree". Best-effort : si plus de place, le reliquat n'est pas réinjecté (symétrique
- * au drain qui peut être partiel).
- */
-function restoreArticleCasiers(article, bottles, opts = {}) {
-  if (!article || bottles <= 0) return;
-  const siteId = currentSiteId();
-  state.casiers = state.casiers || [];
-  state.casierMouvements = state.casierMouvements || [];
-  state.nextId = state.nextId || {};
-  if (!state.nextId.casierMouvement || Number.isNaN(Number(state.nextId.casierMouvement))) state.nextId.casierMouvement = 1;
-  const artNorm = String(article || "").toLowerCase();
-  const stockIt = stockItemForArticle(article);
-  const brasNorm = normalizeBrasserieName(stockIt?.brasserie).toLowerCase();
-  const matching = state.casiers
-    .filter((c) => {
-      if (c.siteId !== siteId) return false;
-      const cn = String(c.article || "").toLowerCase();
-      return cn === artNorm || (brasNorm && cn === brasNorm);
-    })
-    .sort((a, b) => (Number(b.quantiteActuelle) || 0) - (Number(a.quantiteActuelle) || 0));
-  let remaining = bottles;
-  const now = new Date().toISOString();
-  for (const c of matching) {
-    if (remaining <= 0) break;
-    const cap = Math.max(1, Number(c.capacite) || 24);
-    const cur = Math.max(0, Number(c.quantiteActuelle) || 0);
-    const room = cap - cur;
-    if (room <= 0) continue;
-    const put = Math.min(room, remaining);
-    c.quantiteActuelle = cur + put;
-    recomputeCasierStatus(c);
-    c.lastMoveAt = now;
-    c.lastMoveBy = sessionUser || "system";
-    state.casierMouvements.unshift({
-      id: state.nextId.casierMouvement++,
-      siteId,
-      casierId: c.id,
-      casierCode: c.code,
-      article: c.article,
-      type: "entree",
-      quantite: put,
-      source: "",
-      motif: opts.motif || "annulation_vente",
-      commentaire: opts.commentaire || "",
-      factureNumber: opts.factureNumber || "",
-      user: sessionUser || "system",
-      role: currentRole || "-",
-      date: today(),
-      createdAt: now,
-    });
-    remaining -= put;
-  }
-}
 
-/**
- * Retour automatique au fournisseur des casiers devenus PLEINS de bouteilles vides.
- * Dès qu'un casier de collecte atteint sa capacité en bouteilles vides (et ne contient
- * plus de bouteilles pleines), il est marqué "retourne" et journalisé sans aucune action
- * manuelle. Reproduit le comportement du retour manuel (_retourVidesLot / retourVidesCasier) :
- * on retourne des casiers complets, on décrémente les vides du multiple de la capacité, et
- * le casier entièrement rendu est retiré de l'inventaire (reparti chez le fournisseur).
- * Retourne le nombre de casiers complets retournés.
- */
-function autoReturnCompletedVideCasiers(opts = {}) {
-  const siteId = currentSiteId();
-  state.casiers = state.casiers || [];
-  state.casierMouvements = state.casierMouvements || [];
-  state.nextId = state.nextId || {};
-  if (!state.nextId.casierMouvement || Number.isNaN(Number(state.nextId.casierMouvement))) state.nextId.casierMouvement = 1;
-  const now = new Date().toISOString();
-  const idsToDelete = [];
-  let returnedCount = 0;
 
-  // Grouper les casiers vides (sans bouteilles pleines) par article+cap pour consolider les vides éparpillés.
-  const groups = {};
-  for (const c of state.casiers) {
-    if (c.siteId !== siteId) continue;
-    if ((Number(c.quantiteActuelle) || 0) > 0) continue;
-    if ((Number(c.bouteillesVides) || 0) <= 0) continue;
-    if (String(c.statut || "").toLowerCase() === "retourne") continue;
-    const cap = Math.max(1, Number(c.capacite) || 24);
-    const k = `${String(c.article || "").toLowerCase().trim()}::${cap}`;
-    if (!groups[k]) groups[k] = { cap, casiers: [] };
-    groups[k].casiers.push(c);
-  }
-
-  for (const { cap, casiers } of Object.values(groups)) {
-    const totalVides = casiers.reduce((s, c) => s + Math.max(0, Number(c.bouteillesVides) || 0), 0);
-    let videsARetourner = Math.floor(totalVides / cap) * cap;
-    if (videsARetourner <= 0) continue;
-    const nbCasiers = videsARetourner / cap;
-    // Consolider et retirer depuis les casiers les plus pleins en vides d'abord.
-    const sorted = [...casiers].sort((a, b) => (Number(b.bouteillesVides) || 0) - (Number(a.bouteillesVides) || 0));
-    for (const casier of sorted) {
-      if (videsARetourner <= 0) break;
-      const vides = Math.max(0, Number(casier.bouteillesVides) || 0);
-      const take = Math.min(vides, videsARetourner);
-      if (take <= 0) continue;
-      casier.bouteillesVides = vides - take;
-      videsARetourner -= take;
-      casier.statut = "retourne";
-      recomputeCasierStatus(casier);
-      casier.lastMoveAt = now;
-      casier.lastMoveBy = "auto";
-      if ((Number(casier.bouteillesVides) || 0) === 0) idsToDelete.push(casier.id);
-    }
-    state.casierMouvements.unshift({
-      id: state.nextId.casierMouvement++,
-      siteId, casierId: null, casierCode: null, article: casiers[0].article,
-      type: "retour_vide", quantite: nbCasiers * cap, nbCasiers,
-      source: "", motif: opts.motif || "retour_auto",
-      commentaire: `Retour automatique · ${nbCasiers} casier(s) de ${fmt(cap)} btl vides`,
-      user: "auto", role: currentRole || "-",
-      date: today(), createdAt: now,
-    });
-    returnedCount += nbCasiers;
-  }
-
-  if (idsToDelete.length) {
-    state.casiers = state.casiers.filter((c) => !idsToDelete.includes(c.id));
-    idsToDelete.forEach((cid) => markRowDeleted("casiers", cid, siteId));
-  }
-  return returnedCount;
-}
-
-function distributeVidesEnCasiers(article, cap, bottles, now, opts = {}) {
-  if (!article || bottles <= 0) return;
-  const siteId = currentSiteId();
-  state.casiers = state.casiers || [];
-  state.casierMouvements = state.casierMouvements || [];
-  state.nextId = state.nextId || {};
-  if (!state.nextId.casierMouvement) state.nextId.casierMouvement = 1;
-  if (!state.nextId.casier) state.nextId.casier = 1;
-  const ts = now || new Date().toISOString();
-  let remaining = bottles;
-  // Brasserie de l'article source (les casiers de collecte dépendent du format+brasserie, pas de l'article)
-  const srcBr = normalizeBrasserieName(stockItemForArticle(article)?.brasserie || "");
-
-  // Remplir les casiers de collecte existants (vide, même brasserie+format, non retournés), les plus remplis en premier
-  const collectors = state.casiers.filter((c) => {
-    const cBr = normalizeBrasserieName(stockItemForArticle(c.article)?.brasserie || "");
-    return c.siteId === siteId &&
-      (srcBr ? cBr === srcBr : String(c.article || "").toLowerCase() === String(article || "").toLowerCase()) &&
-      Math.max(1, Number(c.capacite) || 24) === cap &&
-      (Number(c.quantiteActuelle) || 0) === 0 &&
-      String(c.statut || "").toLowerCase() !== "retourne";
-  }).sort((a, b) => (Number(b.bouteillesVides) || 0) - (Number(a.bouteillesVides) || 0));
-
-  for (const c of collectors) {
-    if (remaining <= 0) break;
-    const current = Math.max(0, Number(c.bouteillesVides) || 0);
-    const free = cap - current;
-    if (free <= 0) continue;
-    const add = Math.min(free, remaining);
-    c.bouteillesVides = current + add;
-    recomputeCasierStatus(c);
-    c.lastMoveAt = ts;
-    c.lastMoveBy = sessionUser || "system";
-    state.casierMouvements.unshift({
-      id: state.nextId.casierMouvement++,
-      siteId, casierId: c.id, casierCode: c.code, article: c.article,
-      type: "collecte_vide", quantite: add, source: "",
-      motif: opts.motif || "vente",
-      commentaire: opts.commentaire || `Collecte ${add} btl vide(s) B${cap}`,
-      user: sessionUser || "system", role: currentRole || "-",
-      date: today(), createdAt: ts,
-    });
-    remaining -= add;
-  }
-
-  // Auto-créer un casier de collecte uniquement si la brasserie+format est déjà suivie en casiers physiques.
-  // Sans casier existant, le module n'est pas activé pour cette brasserie → pas de prolifération.
-  if (remaining > 0) {
-    const hasExistingForBr = state.casiers.some((c) => {
-      if (c.siteId !== siteId) return false;
-      const cBr = normalizeBrasserieName(stockItemForArticle(c.article)?.brasserie || "");
-      return (srcBr ? cBr === srcBr : String(c.article || "").toLowerCase() === String(article || "").toLowerCase())
-        && Math.max(1, Number(c.capacite) || 24) === cap;
-    });
-    if (!hasExistingForBr) return;
-  }
-  while (remaining > 0) {
-    const fill = Math.min(cap, remaining);
-    const code = nextCasierCode();
-    const newCasier = {
-      id: state.nextId.casier++, siteId, code, article,
-      capacite: cap, quantiteActuelle: 0, bouteillesVides: fill,
-      emplacement: "À retourner", statut: "vide",
-      createdAt: ts, createdBy: sessionUser || "system",
-      lastMoveAt: ts, lastMoveBy: sessionUser || "system",
-    };
-    state.casiers.push(newCasier);
-    state.casierMouvements.unshift({
-      id: state.nextId.casierMouvement++,
-      siteId, casierId: newCasier.id, casierCode: newCasier.code, article,
-      type: "collecte_vide", quantite: fill, source: "",
-      motif: opts.motif || "vente",
-      commentaire: opts.commentaire || `Nouveau casier collecte B${cap}`,
-      user: sessionUser || "system", role: currentRole || "-",
-      date: today(), createdAt: ts,
-    });
-    remaining -= fill;
-  }
-}
 
 function suggestReapproCasiers(article) {
   const item = stockItemForArticle(article);
@@ -22819,205 +22517,8 @@ async function purgerCasiersVides() {
   showToast(`${phantoms.length} casier(s) vide(s) supprimé(s).`);
 }
 
-async function syncCasiersManquants(opts = {}) {
-  if (!opts.silent && !canAnyAdmin()) { showToast("Réservé aux administrateurs."); return 0; }
-  const siteId = currentSiteId();
-  state.casiers = state.casiers || [];
-  if (!state.nextId) state.nextId = {};
-  if (!state.nextId.casier) state.nextId.casier = 1;
-  const eligible = recordsForSite(state.stock).filter((item) => lotType(item) === "casier");
-  if (!eligible.length) return 0; // stock pas encore chargé — ne rien effacer
-  const now = new Date().toISOString();
 
-  // Calcul de ce que les casiers devraient contenir
-  const target = new Map();
-  eligible.forEach((item) => {
-    const btl = Math.max(0, stockActuel(item));
-    if (btl > 0) target.set(String(item.article || "").toLowerCase().trim(), { item, btl, cap: Math.max(1, caseSize(item)) });
-  });
 
-  // Calcul de ce que les casiers contiennent actuellement pour ce site
-  const current = new Map();
-  state.casiers.filter((c) => rowMatchesSite(c, siteId, multiSiteActive())).forEach((c) => {
-    const k = String(c.article || "").toLowerCase().trim();
-    current.set(k, (current.get(k) || 0) + Math.max(0, Number(c.quantiteActuelle) || 0));
-  });
-
-  // Vérifie si tout est déjà synchronisé
-  let inSync = target.size === current.size;
-  if (inSync) {
-    for (const [k, { btl }] of target) {
-      if ((current.get(k) || 0) !== btl) { inSync = false; break; }
-    }
-  }
-  if (inSync) {
-    if (!opts.silent) showToast("Les casiers sont déjà à jour avec le stock.");
-    return 0;
-  }
-
-  // Supprime TOUS les casiers du site et recrée depuis le stock
-  const _removedCasierIds = state.casiers.filter((c) => rowMatchesSite(c, siteId, multiSiteActive())).map((c) => c.id);
-  state.casiers = state.casiers.filter((c) => !rowMatchesSite(c, siteId, multiSiteActive()));
-  _removedCasierIds.forEach((cid) => markRowDeleted("casiers", cid, siteId));
-  target.forEach(({ item, btl, cap }) => {
-    const fullCount = Math.floor(btl / cap);
-    const remainder = btl % cap;
-    for (let i = 0; i < fullCount; i++) {
-      const c = { id: state.nextId.casier++, siteId, code: nextCasierCode(), article: item.article,
-        capacite: cap, quantiteActuelle: cap, bouteillesVides: 0,
-        emplacement: "Réserve", statut: "plein", createdAt: now, createdBy: sessionUser || "-", autoSynced: true };
-      recomputeCasierStatus(c);
-      state.casiers.push(c);
-    }
-    if (remainder > 0) {
-      const c = { id: state.nextId.casier++, siteId, code: nextCasierCode(), article: item.article,
-        capacite: cap, quantiteActuelle: remainder, bouteillesVides: 0,
-        emplacement: "Réserve", statut: "partiel", createdAt: now, createdBy: sessionUser || "-", autoSynced: true };
-      recomputeCasierStatus(c);
-      state.casiers.push(c);
-    }
-  });
-  lsSaveCasiers();
-  try {
-    await persistStatePatch({ casiers: state.casiers, nextId: state.nextId });
-  } catch (e) { lsSaveCasiers(); }
-  if (!opts.silent) {
-    renderCasiers();
-    showToast("Casiers synchronisés avec le stock.");
-  }
-  return 1;
-}
-
-async function syncCasiersFromStockEtVentes() {
-  if (!canAnyAdmin()) { showToast("Réservé aux administrateurs."); return; }
-  const siteId = currentSiteId();
-  const eligible = recordsForSite(state.stock).filter((item) => lotType(item) === "casier");
-  if (!eligible.length) { showToast("Aucun article en stock pour initialiser les casiers."); return; }
-
-  let previewPleins = 0;
-  eligible.forEach((item) => {
-    const cap = Math.max(1, caseSize(item));
-    previewPleins += Math.ceil(Math.max(0, stockActuel(item)) / cap);
-  });
-
-  if (!confirm(
-    `Recréer les casiers depuis le stock actuel ?\n\n` +
-    `  • ${previewPleins} casier(s) PLEINS/PARTIELS (stock actuel)\n\n` +
-    `Les casiers existants de ce site seront remplacés.`
-  )) return;
-
-  state.casiers = state.casiers || [];
-  state.casierMouvements = state.casierMouvements || [];
-  if (!state.nextId) state.nextId = {};
-  if (!state.nextId.casier) state.nextId.casier = 1;
-
-  // Supprimer les casiers du site courant
-  const _removedCasierIds2 = state.casiers.filter((c) => rowMatchesSite(c, siteId, multiSiteActive())).map((c) => c.id);
-  state.casiers = state.casiers.filter((c) => !rowMatchesSite(c, siteId, multiSiteActive()));
-  _removedCasierIds2.forEach((cid) => markRowDeleted("casiers", cid, siteId));
-
-  const now = new Date().toISOString();
-  let createdPleins = 0;
-
-  eligible.forEach((item) => {
-    const cap = Math.max(1, caseSize(item));
-    const stockBtl = Math.max(0, stockActuel(item));
-    if (stockBtl <= 0) return;
-    const fullCount = Math.floor(stockBtl / cap);
-    const remainder = stockBtl % cap;
-    for (let i = 0; i < fullCount; i++) {
-      const c = { id: state.nextId.casier++, siteId, code: nextCasierCode(), article: item.article,
-        capacite: cap, quantiteActuelle: cap, bouteillesVides: 0,
-        emplacement: "Réserve", statut: "plein", createdAt: now, createdBy: sessionUser || "-", autoInitialized: true };
-      recomputeCasierStatus(c);
-      state.casiers.push(c);
-      createdPleins++;
-    }
-    if (remainder > 0) {
-      const c = { id: state.nextId.casier++, siteId, code: nextCasierCode(), article: item.article,
-        capacite: cap, quantiteActuelle: remainder, bouteillesVides: 0,
-        emplacement: "Réserve", statut: "partiel", createdAt: now, createdBy: sessionUser || "-", autoInitialized: true };
-      recomputeCasierStatus(c);
-      state.casiers.push(c);
-      createdPleins++;
-    }
-  });
-
-  lsSaveCasiers();
-  recordStaffAudit("create", "casier_sync",
-    `Sync casiers: ${createdPleins} casier(s)`,
-    `Initialisation depuis stock actuel du site (casiers vides exclus).`
-  );
-  try {
-    await persistStatePatch({ casiers: state.casiers, casierMouvements: state.casierMouvements, nextId: state.nextId });
-  } catch (e) { lsSaveCasiers(); }
-  renderCasiers();
-  showToast(`${fmt(createdPleins)} casier(s) créé(s) depuis le stock actuel.`);
-}
-
-async function ensurePhysicalCasiersFromReserve() {
-  if (!state || !Array.isArray(state.stock)) return;
-  state.casiers = state.casiers || [];
-  state.casierMouvements = state.casierMouvements || [];
-  if (state.casiers.length > 0) return;
-  const eligible = (state.stock || []).filter((item) => {
-    if (lotType(item) === "unite") return false;
-    if (!item.siteId) return true;
-    return true;
-  });
-  let created = 0;
-  eligible.forEach((item) => {
-    const reserve = stockReserve(item);
-    if (reserve <= 0) return;
-    const cap = Math.max(1, caseSize(item));
-    const fullCount = Math.floor(reserve / cap);
-    const remainder = reserve - fullCount * cap;
-    for (let i = 0; i < fullCount; i++) {
-      const code = nextCasierCode();
-      state.casiers.push({
-        id: state.nextId.casier++,
-        siteId: item.siteId || currentSiteId(),
-        code,
-        article: item.article,
-        capacite: cap,
-        quantiteActuelle: cap,
-        bouteillesVides: 0,
-        emplacement: "À ranger",
-        statut: "plein",
-        createdAt: new Date().toISOString(),
-        createdBy: sessionUser || "-",
-        autoInitialized: true,
-      });
-      created++;
-    }
-    if (remainder > 0) {
-      const code = nextCasierCode();
-      state.casiers.push({
-        id: state.nextId.casier++,
-        siteId: item.siteId || currentSiteId(),
-        code,
-        article: item.article,
-        capacite: cap,
-        quantiteActuelle: remainder,
-        bouteillesVides: 0,
-        emplacement: "À ranger",
-        statut: "partiel",
-        createdAt: new Date().toISOString(),
-        createdBy: sessionUser || "-",
-        autoInitialized: true,
-      });
-      created++;
-    }
-  });
-  if (created > 0) {
-    recordStaffAudit("create", "casier_init", `Initialisation casiers physiques (${created})`, `Création automatique de ${created} casier(s) à partir de la réserve actuelle.`);
-    try {
-      await persistStatePatch({ casiers: state.casiers, nextId: state.nextId });
-    } catch (e) {
-      console.warn("ensurePhysicalCasiersFromReserve: persist failed", e);
-    }
-  }
-}
 
 function snapshotItemStock(item) {
   if (!item) return { frigo: 0, reserve: 0, total: 0 };
@@ -23043,7 +22544,7 @@ async function createCasier({ article, capacite, emplacement, quantiteActuelle =
   const code = nextCasierCode();
   const now = new Date().toISOString();
   const casier = {
-    id: state.nextId.casier++,
+    id: newCasierRowId(),
     siteId: currentSiteId(),
     code,
     article: brasserie,
@@ -23061,7 +22562,7 @@ async function createCasier({ article, capacite, emplacement, quantiteActuelle =
   const _mvtBeforeLen = state.casierMouvements.length;
   if (qty0 > 0) {
     state.casierMouvements.unshift({
-      id: state.nextId.casierMouvement++,
+      id: newCasierRowId(),
       siteId: currentSiteId(), casierId: casier.id, casierCode: casier.code, article: casier.article,
       type: "entree", quantite: qty0, source: "correction", motif: "",
       commentaire: "Quantite initiale (creation casier)",
@@ -23072,7 +22573,7 @@ async function createCasier({ article, capacite, emplacement, quantiteActuelle =
   }
   if (vides0 > 0) {
     state.casierMouvements.unshift({
-      id: state.nextId.casierMouvement++,
+      id: newCasierRowId(),
       siteId: currentSiteId(), casierId: casier.id, casierCode: casier.code, article: casier.article,
       type: "retour_vide", quantite: vides0, nbCasiers: Math.floor(vides0 / cap),
       source: "", motif: "retour_fournisseur",
@@ -23109,8 +22610,15 @@ async function casierEntree(casierId, qty, { source = "fournisseur", commentaire
   if (q <= 0) { showToast("Quantite invalide."); return false; }
   const cap = Math.max(1, Number(casier.capacite) || 1);
   const current = Math.max(0, Number(casier.quantiteActuelle) || 0);
-  if (current + q > cap) {
-    showToast(`Capacite depassee (${cap}). Disponible: ${cap - current}.`);
+  const room = cap - current - Math.max(0, Number(casier.bouteillesVides) || 0);
+  if (q > room) {
+    showToast(`Pas assez de place dans ce casier. Disponible : ${fmt(Math.max(0, room))}.`);
+    return false;
+  }
+  // On range des bouteilles déjà en stock : une livraison passe par la réception fournisseur.
+  const nonRangees = Math.max(0, -(casierEcarts().find((e) => e.key === casierArticleKey(casier))?.ecart || 0));
+  if (q > nonRangees) {
+    showToast(`Le stock n'a que ${fmt(nonRangees)} bouteille(s) hors casier pour cet article. Pour une livraison, utilisez la réception fournisseur.`);
     return false;
   }
   const before = JSON.parse(JSON.stringify(casier));
@@ -23123,7 +22631,7 @@ async function casierEntree(casierId, qty, { source = "fournisseur", commentaire
 
   state.casierMouvements = state.casierMouvements || [];
   state.casierMouvements.unshift({
-    id: state.nextId.casierMouvement++,
+    id: newCasierRowId(),
     siteId: currentSiteId(),
     casierId: casier.id,
     casierCode: casier.code,
@@ -23240,8 +22748,6 @@ async function casierSortie(casierId, qty, { motif = "autre", commentaire = "" }
   }
   const motifKey = String(motif || "autre").trim().toLowerCase();
   let frigoPlan = null;
-  let stockDeducted = false;
-  let stockNotLinked = false;
   if (motifKey === "frigo") {
     frigoPlan = buildCasierToFrigoStockPlan(casier, q);
     if (!frigoPlan.ok) {
@@ -23249,55 +22755,27 @@ async function casierSortie(casierId, qty, { motif = "autre", commentaire = "" }
       return false;
     }
   } else {
-    // Vente, casse, transfert, autre → déduire du stock catalogue pour rester cohérent
-    const candidates = stockCandidatesForCasierFrigoTransfer(casier);
-    if (candidates.length) {
-      const now = new Date().toISOString();
-      let rem = q;
-      candidates.forEach((it) => normalizePhysicalStock(it));
-      for (const it of candidates) {
-        if (rem <= 0) break;
-        const avail = stockActuel(it);
-        if (avail <= 0) continue;
-        const take = Math.min(rem, avail);
-        consumePhysicalStock(it, take);
-        it.sorties = (Number(it.sorties) || 0) + take;
-        it.lastSortieAt = now;
-        it.lastSortieBy = sessionUser || "-";
-        rem -= take;
-      }
-      stockDeducted = true;
-    } else {
-      // Aucun article catalogue lié : le casier est déduit mais le stock catalogue ne bouge pas.
-      // On le signale (toast + trace dans le mouvement) pour éviter une désynchronisation silencieuse.
-      stockNotLinked = true;
-      showToast(`Sortie casier enregistrée. Aucun article catalogue lié (${String(casier.article || "?")}) : le stock catalogue n'a pas été modifié.`);
-    }
-  }
-  if (stockNotLinked) {
-    commentaire = [String(commentaire || ""), "stock catalogue non impacté (aucun article lié)"]
-      .filter(Boolean).join(" · ");
+    return casierPerte(casier, q, motifKey, commentaire);
   }
   const before = JSON.parse(JSON.stringify(casier));
   const _mvtBeforeLen = (state.casierMouvements || []).length;
   const _stockSnap = JSON.parse(JSON.stringify(state.stock || []));
 
-  casier.quantiteActuelle = current - q;
-  recomputeCasierStatus(casier);
+  // La bouteille mise au frigo est toujours en stock : elle quitte son casier à la vente, pas avant.
   casier.lastMoveAt = new Date().toISOString();
   casier.lastMoveBy = sessionUser || "-";
 
   state.casierMouvements = state.casierMouvements || [];
   state.casierMouvements.unshift({
-    id: state.nextId.casierMouvement++,
+    id: newCasierRowId(),
     siteId: currentSiteId(),
     casierId: casier.id,
     casierCode: casier.code,
     article: casier.article,
-    type: "sortie",
+    type: "frigo",
     quantite: q,
     source: "",
-    motif: String(motif || "autre"),
+    motif: "frigo",
     commentaire: String(commentaire || ""),
     user: sessionUser || "-",
     role: currentRole || "-",
@@ -23326,12 +22804,191 @@ async function casierSortie(casierId, qty, { motif = "autre", commentaire = "" }
     staffAuditLog: (state.staffAuditLog || []).slice(0, 3),
     nextId: state.nextId,
   };
-  if ((frigoPlan && frigoPlan.ok) || stockDeducted) {
+  if (frigoPlan && frigoPlan.ok) {
     patch._putDelta.stock = true;
     patch.stock = rowsChangedSince(_stockSnap, state.stock, currentSiteId());
   }
   await persistStatePatch(patch);
   return true;
+}
+
+/** Casse, transfert… : une perte de stock ; le serveur retire la bouteille du stock ET du casier choisi. */
+async function casierPerte(casier, qty, motifKey, commentaire = "") {
+  if (motifKey === "vente") {
+    showToast("Une vente se saisit dans les commandes : le casier se met à jour tout seul.");
+    return false;
+  }
+  if (!canManageCasier()) { showToast("Reserve au gerant ou administrateur."); return false; }
+  const item = stockCandidatesForCasierFrigoTransfer(casier).find((it) => stockActuel(it) >= qty);
+  if (!item) { showToast("Aucun article en stock ne correspond à ce casier."); return false; }
+  const labels = { casse: "Casse", transfert: "Transfert sortant" };
+  const loss = {
+    id: newCasierRowId(),
+    siteId: currentSiteId(),
+    article: item.article,
+    casierId: casier.id,
+    qty,
+    motif: labels[motifKey] || "Autre",
+    notes: String(commentaire || ""),
+    date: today(),
+    createdAt: new Date().toISOString(),
+    createdBy: sessionUser || "-",
+  };
+  recordStaffAudit("create", "perte", `Perte · ${item.article}`, `${fmt(qty)} btl · ${loss.motif} · ${casier.code}`);
+  await persistStatePatch({
+    _putDelta: { stockLosses: true, staffAuditLog: true },
+    stockLosses: [loss],
+    staffAuditLog: (state.staffAuditLog || []).slice(0, 1),
+  });
+  return true;
+}
+
+function casierArticleKey(row) {
+  const cap = Math.max(1, Number(row?.capacite) || 24);
+  return `${String(row?.article || "").toLowerCase().trim()}::${cap}`;
+}
+
+/** Une ligne par article + format : contenu des casiers comparé au stock. */
+function casierLignes() {
+  const lignes = new Map();
+  recordsForSite(state.stock || []).filter((it) => lotType(it) === "casier").forEach((it) => {
+    const cap = Math.max(1, caseSize(it));
+    const key = casierArticleKey({ article: it.article, capacite: cap });
+    lignes.set(key, { key, article: it.article, cap, stock: stockActuel(it), casiers: 0, pleines: 0, vides: 0, lie: true });
+  });
+  casiersForSite().forEach((c) => {
+    const key = casierArticleKey(c);
+    if (!lignes.has(key)) {
+      lignes.set(key, { key, article: c.article || "—", cap: Math.max(1, Number(c.capacite) || 24), stock: 0, casiers: 0, pleines: 0, vides: 0, lie: false });
+    }
+    const l = lignes.get(key);
+    l.casiers += 1;
+    l.pleines += Math.max(0, Number(c.quantiteActuelle) || 0);
+    l.vides += Math.max(0, Number(c.bouteillesVides) || 0);
+  });
+  return [...lignes.values()].sort((a, b) => Number(b.lie) - Number(a.lie) || String(a.article).localeCompare(String(b.article), "fr"));
+}
+
+/** Articles dont les casiers ne contiennent pas exactement le stock (ecart > 0 : trop dans les casiers). */
+function casierEcarts() {
+  return casierLignes().map((l) => ({ ...l, ecart: l.pleines - l.stock })).filter((l) => l.ecart !== 0);
+}
+
+function openCasierComptage() {
+  if (!canManageCasier()) { showToast("Reserve au gerant ou administrateur."); return; }
+  const body = document.getElementById("casier-comptage-rows");
+  if (!body) return;
+  body.innerHTML = casierLignes().map((l) => `<tr data-comptage-key="${escapeHtml(l.key)}">
+    <td><strong>${escapeHtml(l.article)}</strong> <span class="muted">B${fmt(l.cap)}</span>${l.lie ? "" : " <span class=\"muted\">(non lié à un article en casier)</span>"}</td>
+    <td style="text-align:right">${fmt(l.stock)}</td>
+    <td style="text-align:right" class="muted">${fmt(l.casiers)} cas. · ${fmt(l.vides)} vides</td>
+    <td><input type="number" min="0" step="1" inputmode="numeric" data-comptage-casiers aria-label="Casiers comptés ${escapeHtml(l.article)}" style="width:84px"></td>
+    <td><input type="number" min="0" step="1" inputmode="numeric" data-comptage-vides aria-label="Bouteilles vides comptées ${escapeHtml(l.article)}" style="width:84px"></td>
+  </tr>`).join("");
+  openModal("modal-casier-comptage");
+}
+
+/** Répartit pleines puis vides dans `nb` casiers ; les derniers peuvent rester sans bouteille. */
+function repartirCasiers(nb, cap, pleines, vides) {
+  return Array.from({ length: nb }, () => {
+    const q = Math.min(cap, pleines);
+    const v = Math.min(cap - q, vides);
+    pleines -= q;
+    vides -= v;
+    return { q, v };
+  });
+}
+
+async function saveCasierComptage() {
+  if (!canManageCasier()) { showToast("Reserve au gerant ou administrateur."); return; }
+  const lignes = new Map(casierLignes().map((l) => [l.key, l]));
+  const comptes = [];
+  for (const tr of document.querySelectorAll("#casier-comptage-rows tr")) {
+    const l = lignes.get(tr.dataset.comptageKey);
+    const rawN = tr.querySelector("[data-comptage-casiers]").value.trim();
+    const rawV = tr.querySelector("[data-comptage-vides]").value.trim();
+    if (!l || (!rawN && !rawV)) continue;
+    const nb = Number(rawN);
+    const vides = Number(rawV);
+    if (!rawN || !rawV || !Number.isInteger(nb) || !Number.isInteger(vides) || nb < 0 || vides < 0 || nb > 2000) {
+      showToast(`${l.article} : indiquez le nombre de casiers ET de bouteilles vides (0 si aucune).`);
+      return;
+    }
+    if (nb * l.cap < l.stock + vides) {
+      showToast(`${l.article} : ${fmt(nb)} casier(s) ne peuvent pas contenir ${fmt(l.stock)} pleines + ${fmt(vides)} vides. Recomptez, ou corrigez d'abord le stock.`);
+      return;
+    }
+    comptes.push({ l, nb, vides });
+  }
+  if (!comptes.length) { showToast("Aucune ligne remplie."); return; }
+  const avant = comptes.reduce((n, c) => n + c.l.casiers, 0);
+  const apres = comptes.reduce((n, c) => n + c.nb, 0);
+  if (!window.confirm(
+    `Enregistrer le comptage de ${fmt(comptes.length)} article(s) ?\n\nCasiers dans l'application : ${fmt(avant)} → ${fmt(apres)}\n\nLe stock de bouteilles pleines ne change pas.`,
+  )) return;
+
+  const siteId = currentSiteId();
+  const now = new Date().toISOString();
+  state.casiers = state.casiers || [];
+  state.casierMouvements = state.casierMouvements || [];
+  state.nextId = state.nextId || {};
+  const touched = [];
+  const removed = [];
+  const mvts = [];
+  comptes.forEach(({ l, nb, vides }) => {
+    // Garder d'abord les casiers réservés à une commande, puis les plus remplis.
+    const existing = casiersForSite().filter((c) => casierArticleKey(c) === l.key)
+      .sort((a, b) => Number(Boolean(b.reservedByPoId)) - Number(Boolean(a.reservedByPoId))
+        || (Number(b.quantiteActuelle) || 0) - (Number(a.quantiteActuelle) || 0));
+    const drop = existing.slice(nb).map((c) => c.id);
+    // Les réservés passent en dernier pour rester vides de bouteilles pleines.
+    const kept = existing.slice(0, nb).sort((a, b) => Number(Boolean(a.reservedByPoId)) - Number(Boolean(b.reservedByPoId)));
+    removed.push(...drop);
+    while (kept.length < nb) {
+      const c = {
+        id: newCasierRowId(), siteId, code: nextCasierCode(), article: l.article, capacite: l.cap,
+        quantiteActuelle: 0, bouteillesVides: 0, emplacement: "Réserve", statut: "vide",
+        createdAt: now, createdBy: sessionUser || "-",
+      };
+      state.casiers.push(c);
+      kept.unshift(c);
+    }
+    repartirCasiers(nb, l.cap, l.stock, vides).forEach(({ q, v }, i) => {
+      const c = kept[i];
+      c.quantiteActuelle = q;
+      c.bouteillesVides = v;
+      c.statut = "vide";
+      if (q > 0) { delete c.reservedByPoId; delete c.reservedAt; }
+      recomputeCasierStatus(c);
+      c.lastMoveAt = now;
+      c.lastMoveBy = sessionUser || "-";
+      touched.push(c);
+    });
+    mvts.push({
+      id: newCasierRowId(), siteId, casierId: null, casierCode: null, article: l.article,
+      type: "comptage", quantite: l.stock, source: "", motif: "comptage",
+      commentaire: `Casiers ${l.casiers} → ${nb} · vides ${l.vides} → ${vides}`,
+      user: sessionUser || "-", role: currentRole || "-", date: today(), createdAt: now,
+    });
+  });
+  const dropIds = new Set(removed);
+  state.casiers = state.casiers.filter((c) => !dropIds.has(c.id));
+  removed.forEach((cid) => markRowDeleted("casiers", cid, siteId));
+  state.casierMouvements = [...mvts, ...state.casierMouvements];
+  recordStaffAudit("update", "casier_comptage", `Comptage casiers : ${avant} → ${apres}`,
+    comptes.map(({ l, nb, vides }) => `${l.article} B${l.cap} : ${l.casiers} → ${nb} casier(s), ${l.vides} → ${vides} vide(s)`).join("\n"));
+  await persistStatePatch({
+    _putDelta: { casiers: true, casierMouvements: true, staffAuditLog: true },
+    casiers: touched,
+    casierMouvements: mvts,
+    staffAuditLog: (state.staffAuditLog || []).slice(0, 1),
+    nextId: state.nextId,
+  });
+  closeModal("modal-casier-comptage");
+  renderCasiers();
+  renderCasierPhysique();
+  renderDashboard();
+  showToast(`Comptage enregistré : ${fmt(apres)} casier(s).`);
 }
 
 async function deleteCasier(casierId) {
@@ -23393,16 +23050,16 @@ async function _retourVidesLot(matchingVides, cap, label, maxCasiers) {
     if (take <= 0) continue;
     casier.bouteillesVides = vides - take;
     toTake -= take;
-    casier.statut = "retourne";
     recomputeCasierStatus(casier);
     casier.lastMoveAt = now;
     casier.lastMoveBy = sessionUser || "system";
-    if ((Number(casier.bouteillesVides) || 0) === 0 && (Number(casier.quantiteActuelle) || 0) === 0) {
+    // Autant de casiers supprimés que de casiers rendus ; les autres restent sur place, sans bouteille.
+    if (idsToDelete.length < processed && casier.bouteillesVides === 0 && (Number(casier.quantiteActuelle) || 0) === 0) {
       idsToDelete.push(casier.id);
     }
   }
   state.casierMouvements.unshift({
-    id: state.nextId.casierMouvement++,
+    id: newCasierRowId(),
     siteId, casierId: null, casierCode: null, article: sorted[0]?.article || "",
     type: "retour_vide", quantite: processed * cap, nbCasiers: processed,
     source: "", motif: "retour_fournisseur",
@@ -23457,9 +23114,7 @@ async function retourVidesCasier(casierId, qty) {
   const cap = Math.max(1, Number(casier.capacite) || 24);
   const q = Math.max(0, Math.floor(Number(qty) || 0));
   if (q <= 0) { showToast("Quantité invalide."); return false; }
-  const statutCasier = String(casier.statut || "").toLowerCase();
-  const rawVides = Math.max(0, Number(casier.bouteillesVides) || 0);
-  const vides = (statutCasier === "vide" && rawVides === 0) ? cap : rawVides;
+  const vides = Math.max(0, Number(casier.bouteillesVides) || 0);
   if (q > vides) { showToast(`Seulement ${fmt(vides)} bouteille(s) vide(s) dans ce casier.`); return false; }
   const nbCasiers = Math.floor(q / cap);
   casier.bouteillesVides = Math.max(0, vides - q);
@@ -23471,7 +23126,7 @@ async function retourVidesCasier(casierId, qty) {
   state.nextId = state.nextId || {};
   if (!state.nextId.casierMouvement) state.nextId.casierMouvement = 1;
   state.casierMouvements.unshift({
-    id: state.nextId.casierMouvement++,
+    id: newCasierRowId(),
     siteId: currentSiteId(),
     casierId: casier.id,
     casierCode: casier.code,
@@ -23690,7 +23345,7 @@ function renderCasierPhysique() {
             <td>${escapeHtml(formatDateDdMmYyyy(m.date || (m.createdAt || "").slice(0, 10)))}</td>
             <td>${findCasierById(Number(m.casierId)) ? `<button type="button" class="link-btn" data-casier-mvt-detail="${Number(m.casierId) || ""}" style="font-weight:700;padding:0;border:none;background:none;color:var(--mm-primary);cursor:pointer;text-decoration:underline">${escapeHtml(m.casierCode || "-")}</button>` : `<span style="font-weight:600;color:#9e9e9e;text-decoration:line-through" title="Casier supprimé">${escapeHtml(m.casierCode || "-")}</span>`}</td>
             <td>${escapeHtml(m.article || "-")}</td>
-            <td>${m.type === "retour_vide" ? "<span class='badge badge-amber'>Retour vides</span>" : m.type === "sortie" ? "<span class='badge badge-red'>Sortie</span>" : "<span class='badge badge-green'>Entrée</span>"}</td>
+            <td>${casierMvtBadge(m.type)}</td>
             <td style="text-align:right">${m.type === "retour_vide" && m.nbCasiers ? `<strong>${fmt(m.nbCasiers)} casier(s)</strong> <span class="muted">(${fmt(m.quantite)} btl)</span>` : fmt(m.quantite)}</td>
             <td>${escapeHtml(m.type === "retour_vide" ? (m.commentaire || "retour fournisseur") : m.type === "sortie" ? (m.motif || "") : (m.source || ""))}</td>
             <td class="casier-mvt-col-note">${escapeHtml(m.commentaire || "")}</td>
@@ -23732,7 +23387,7 @@ function openCasierPhysDetailModal(casierId) {
         </tr></thead>
         <tbody>${mvts.map((m) => `<tr>
           <td>${escapeHtml(formatDateDdMmYyyy(m.date || (m.createdAt || "").slice(0, 10)))}</td>
-          <td>${m.type === "retour_vide" ? "<span class='badge badge-amber'>Retour vides</span>" : m.type === "sortie" ? "<span class='badge badge-red'>Sortie</span>" : "<span class='badge badge-green'>Entrée</span>"}</td>
+          <td>${casierMvtBadge(m.type)}</td>
           <td style="text-align:right">${fmt(m.quantite)}</td>
           <td>${escapeHtml(m.type === "sortie" ? (m.motif || "") : (m.source || m.commentaire || ""))}</td>
           <td class="casier-mvt-col-note">${escapeHtml(m.commentaire || "")}</td>
@@ -23913,6 +23568,7 @@ function updateCasierPhysMovePreview() {
       else preview.textContent = `Après : ${fmt(after)}/${fmt(cap)} btl.`;
     } else {
       if (qty > cur) preview.textContent = `Refusé : stock insuffisant (max ${fmt(cur)}).`;
+      else if (document.getElementById("casier-phys-move-motif")?.value === "frigo") preview.textContent = "La bouteille reste comptée dans ce casier jusqu'à sa vente.";
       else preview.textContent = `Après : ${fmt(cur - qty)}/${fmt(cap)} btl.`;
     }
   }
@@ -23978,6 +23634,7 @@ async function enable2FA() {
     await apiRequest(API.twoFaEnable, { method: "POST", body: JSON.stringify({ username, code }) });
     state = await apiRequest(API.state);
     rememberStockQtyBase(state?.stock);
+    rememberCasierBase(state?.casiers);
     closeModal("modal-2fa");
     renderUsersList();
     syncUserAccountPanel();
@@ -23993,6 +23650,7 @@ async function disableTwoFactor(username) {
     await apiRequest(API.twoFaDisable, { method: "POST", body: JSON.stringify({ username }) });
     state = await apiRequest(API.state);
     rememberStockQtyBase(state?.stock);
+    rememberCasierBase(state?.casiers);
     renderUsersList();
     syncUserAccountPanel();
     renderHome2FAAlert();
@@ -24200,46 +23858,12 @@ async function logout() {
   }
 }
 
-function migrateCasiersVidesBouteillesVides() {
-  if (!Array.isArray(state.casiers)) return;
-  const now = new Date().toISOString();
-  let changed = false;
 
-  // 1. Casiers vides (qty=0) sans bouteillesVides jamais initialisées (legacy) → initialiser à capacite
-  // On ne touche PAS aux casiers où bouteillesVides est explicitement 0 (nouveau code)
-  state.casiers.forEach((c) => {
-    const cap = Math.max(1, Number(c.capacite) || 24);
-    const qty = Math.max(0, Number(c.quantiteActuelle) || 0);
-    const statut = String(c.statut || "").toLowerCase();
-    // c.bouteillesVides == null : champ absent = données legacy → migrer
-    // c.bouteillesVides === 0   : champ présent et vide volontairement → ne pas toucher
-    if (qty <= 0 && c.bouteillesVides == null && statut !== "retourne") {
-      c.bouteillesVides = cap;
-      c.statut = "vide";
-      changed = true;
-    }
-  });
-
-  // 2. Casiers partiels (qty>0) avec bouteillesVides > 0 → déplacer vers casiers de collecte
-  state.casiers.forEach((c) => {
-    const qty = Math.max(0, Number(c.quantiteActuelle) || 0);
-    const vides = Math.max(0, Number(c.bouteillesVides) || 0);
-    if (qty > 0 && vides > 0) {
-      const cap = Math.max(1, Number(c.capacite) || 24);
-      distributeVidesEnCasiers(c.article, cap, vides, now, { motif: "migration" });
-      c.bouteillesVides = 0;
-      changed = true;
-    }
-  });
-
-  if (changed) lsSaveCasiers();
-}
-
-async function bootstrapAuthenticatedApp(opts = {}) {
-  const skipCasierLsRestore = Boolean(opts.skipCasierLsRestore);
+async function bootstrapAuthenticatedApp() {
   try {
     state = await apiRequest(API.state);
     rememberStockQtyBase(state?.stock);
+    rememberCasierBase(state?.casiers);
     offlineSaveState(state);
     offlinePendingClear();
   } catch (err) {
@@ -24247,6 +23871,7 @@ async function bootstrapAuthenticatedApp(opts = {}) {
     if (!cached) throw err;
     state = cached;
     rememberStockQtyBase(state?.stock);
+    rememberCasierBase(state?.casiers);
     showToast("Mode hors ligne — données du dernier accès chargées.");
     updateOfflineBanner();
   }
@@ -24281,22 +23906,6 @@ async function bootstrapAuthenticatedApp(opts = {}) {
   if (!state.nextId.casier || Number.isNaN(Number(state.nextId.casier))) state.nextId.casier = 1;
   if (!state.nextId.casierMouvement || Number.isNaN(Number(state.nextId.casierMouvement))) state.nextId.casierMouvement = 1;
   if (!state.nextId.workShift || Number.isNaN(Number(state.nextId.workShift))) state.nextId.workShift = 100;
-  // Restaurer depuis localStorage si le serveur n'a pas les casiers (éviter après purge / reset : cache local obsolète)
-  if (!skipCasierLsRestore && !state.casiers.length) lsRestoreCasiers();
-  // Migration : casiers vides existants sans bouteillesVides tracquées → initialiser à capacite
-  migrateCasiersVidesBouteillesVides();
-  // Traiter les vides déjà accumulés avant le déploiement du retour auto (données existantes).
-  const _bootReturned = autoReturnCompletedVideCasiers({ motif: "retour_auto_boot" });
-  if (_bootReturned > 0) {
-    const newMvts = (state.casierMouvements || []).slice(0, Math.min(20, state.casierMouvements.length));
-    const touched = (state.casiers || []).filter((c) => String(c.siteId || "") === String(currentSiteId() || ""));
-    await persistStatePatch({
-      _putDelta: { casiers: true, casierMouvements: true },
-      casiers: touched.slice(0, 200),
-      casierMouvements: newMvts,
-      nextId: state.nextId,
-    });
-  }
   if (state.nextId.auditEntry === undefined || state.nextId.auditEntry === null) state.nextId.auditEntry = 0;
   knownQrOrderIds = new Set(qrOrdersForCurrentSite(state).map((item) => item.id));
   qrAlertCount = 0;
@@ -24617,17 +24226,14 @@ function attachEvents() {
   document.getElementById("co-cs")?.addEventListener("change", renderCasierOrderPreview);
   document.getElementById("co-vides")?.addEventListener("input", renderCasierOrderPreview);
   document.getElementById("co-submit-btn")?.addEventListener("click", submitCasierOrder);
+  document.getElementById("save-casier-comptage-btn")?.addEventListener("click", () => saveCasierComptage().catch(handleApiError));
   document.getElementById("stock-card-casiers")?.addEventListener("click", (e) => {
     if (e.target.closest(".purge-casiers-btn")) {
       purgerCasiersVides().catch(handleApiError);
       return;
     }
-    if (e.target.closest(".sync-casiers-manquants-btn")) {
-      syncCasiersManquants().catch(handleApiError);
-      return;
-    }
-    if (e.target.closest(".sync-casiers-btn")) {
-      syncCasiersFromStockEtVentes().catch(handleApiError);
+    if (e.target.closest(".casier-comptage-btn")) {
+      openCasierComptage();
       return;
     }
     const btn = e.target.closest(".co-open-btn");
@@ -25179,8 +24785,9 @@ document.getElementById("fab-btn").addEventListener("click", () => {
     try {
       state = await apiRequest(API.reset, { method: "POST", body: JSON.stringify({ reauthToken }) });
       rememberStockQtyBase(state?.stock);
+      rememberCasierBase(state?.casiers);
       activeOrderId = null;
-      await bootstrapAuthenticatedApp({ skipCasierLsRestore: true });
+      await bootstrapAuthenticatedApp();
       lsSaveCasiers();
       showToast("Application reinitialisee.");
     } catch (error) {
@@ -25223,7 +24830,7 @@ document.getElementById("fab-btn").addEventListener("click", () => {
         compatPut = true;
       }
       activeOrderId = null;
-      await bootstrapAuthenticatedApp({ skipCasierLsRestore: true });
+      await bootstrapAuthenticatedApp();
       lsSaveCasiers();
       showToast(
         compatPut

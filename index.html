@@ -3093,6 +3093,27 @@
     </div>
   </div>
 
+  <div id="modal-casier-comptage" class="modal-overlay" aria-hidden="true">
+    <div class="modal">
+      <div class="modal-handle"></div>
+      <div class="section-head">
+        <h3>Comptage physique des casiers</h3>
+        <button class="icon-btn close-modal" data-close="modal-casier-comptage" type="button">Fermer</button>
+      </div>
+      <p class="form-hint">Pour chaque article, comptez <strong>tous</strong> les casiers sur place (pleins, entamés et vides) et les bouteilles vides. Une ligne laissée vide n'est pas modifiée. Mettez 0 et 0 pour un casier qui n'existe plus.</p>
+      <div style="overflow-x:auto">
+        <table class="data-table" style="width:100%;font-size:0.85rem">
+          <thead><tr><th>Article</th><th style="text-align:right">Pleines (stock)</th><th style="text-align:right">Dans l'application</th><th>Casiers comptés</th><th>Bouteilles vides</th></tr></thead>
+          <tbody id="casier-comptage-rows"></tbody>
+        </table>
+      </div>
+      <div class="button-stack">
+        <button id="save-casier-comptage-btn" class="btn btn-primary" type="button">Enregistrer le comptage</button>
+        <button class="btn btn-outline close-modal" data-close="modal-casier-comptage" type="button">Annuler</button>
+      </div>
+    </div>
+  </div>
+
   <div id="modal-perte" class="modal-overlay" aria-hidden="true">
     <div class="modal">
       <div class="modal-handle"></div>
@@ -3244,8 +3265,7 @@
         <div class="form-group hidden" id="casier-phys-move-motif-wrap">
           <label for="casier-phys-move-motif">Motif</label>
           <select id="casier-phys-move-motif">
-            <option value="vente" selected>Vente</option>
-            <option value="frigo">Vers frigo</option>
+            <option value="frigo" selected>Vers frigo</option>
             <option value="casse">Casse / perte</option>
             <option value="transfert">Transfert sortant</option>
             <option value="autre">Autre</option>
@@ -3426,7 +3446,7 @@
   <script src="./cave-components.js"></script>
   <script src="./cave-extras.js"></script>
   <script src="./cave-order-pad.js"></script>
-  <script src="./app-orders.js?v=438"></script>
+  <script src="./app-orders.js?v=439"></script>
   <script src="./restaurant-module.js"></script>
 </body>
 </html>

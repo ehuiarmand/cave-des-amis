@@ -29,6 +29,7 @@ from urllib.parse import parse_qs, quote, urlparse, urlencode
 from urllib.request import Request, urlopen
 
 import license as mm_license
+import casier_sync
 import cash_pay
 import wave_pay
 
@@ -2869,6 +2870,80 @@ def sync_stock_with_movements(state: dict[str, Any], before: dict[str, dict[str,
         apply_stock_movement_deltas(stock, deltas, kind)
 
 
+def _physical_by_article(stock: list[Any] | None) -> dict[tuple[str, str], int]:
+    """(site, article) → bouteilles réellement en stock."""
+    return {
+        (str(r.get("siteId") or ""), str(r.get("article") or "").strip().casefold()): _stock_physical(r)
+        for r in stock or [] if isinstance(r, dict)
+    }
+
+
+def snapshot_before_put(state: dict[str, Any]) -> dict[str, Any]:
+    """Photo du stock et des casiers avant fusion d'un PUT."""
+    return {
+        "physical": _physical_by_article(state.get("stock")),
+        "loss_ids": {str(r.get("id")) for r in state.get("stockLosses") or [] if isinstance(r, dict)},
+        "rows": {
+            key: {str(r.get("id")): copy.deepcopy(r) for r in state.get(key) or [] if isinstance(r, dict)}
+            for key in ("stock", "casiers", "casierMouvements")
+        },
+    }
+
+
+def sync_casiers_after_put(
+    state: dict[str, Any],
+    before: dict[str, Any],
+    mov_before: dict[str, dict[str, tuple[str, str, int]]],
+    session: dict[str, Any],
+    payload: dict[str, Any],
+    put_delta: dict[str, bool],
+    delta_rows: dict[str, list],
+) -> None:
+    """Répercute ventes, pertes et inventaires sur les casiers, puis prépare l'écriture.
+
+    En mode delta, PostgreSQL doit recevoir les lignes FUSIONNÉES : les lignes
+    brutes du téléphone remettraient d'anciennes quantités au redémarrage.
+    """
+    after_sales = _movement_bottle_map(state.get("ventes"), "vente")
+    sales = _movement_deltas(mov_before["ventes"], after_sales)
+    refs: dict[tuple[str, str], str] = {}
+    for row in state.get("ventes") or []:
+        if isinstance(row, dict) and str(row.get("id")) not in mov_before["ventes"]:
+            key = (str(row.get("siteId") or ""), str(row.get("article") or "").strip().casefold())
+            refs.setdefault(key, str(row.get("factureNumber") or ""))
+    casier_sync.apply_movements(
+        state,
+        sales=sales,
+        losses=_movement_deltas(mov_before["stockLosses"], _movement_bottle_map(state.get("stockLosses"), "perte")),
+        purchases=_movement_deltas(mov_before["stockEntrees"], _movement_bottle_map(state.get("stockEntrees"), "entree")),
+        new_loss_rows=[
+            r for r in state.get("stockLosses") or []
+            if isinstance(r, dict) and str(r.get("id")) not in before["loss_ids"]
+        ],
+        sale_refs=refs,
+        physical_before=before["physical"],
+        physical_after=_physical_by_article(state.get("stock")),
+        user=str(session.get("username") or "system"),
+        role=str(session.get("role") or "-"),
+    )
+    had_delta = bool(put_delta)
+    for key, old in before["rows"].items():
+        now = {str(r.get("id")): r for r in state.get(key) or [] if isinstance(r, dict)}
+        sent = {str(r.get("id")) for r in (payload.get(key) or []) if isinstance(r, dict)}
+        touched = [r for rid, r in now.items() if rid in sent or old.get(rid) != r]
+        gone = [{"id": r.get("id"), "siteId": r.get("siteId"), "_deleted": True} for rid, r in old.items() if rid not in now]
+        if key not in payload:
+            if not touched and not gone:
+                continue
+            payload[key] = []  # clé à écrire et à renvoyer au client
+            if had_delta:
+                put_delta[key] = True
+        if put_delta.get(key):
+            delta_rows[key] = touched + gone
+            if key == "casiers":
+                payload["_casiersDelta"] = copy.deepcopy(delta_rows[key])
+
+
 def merge_next_id_dict(current: dict[str, Any], incoming: dict[str, Any] | None) -> dict[str, Any]:
     """Fusionne deux dicts de compteurs d'ids en gardant le maximum par clé."""
     out = dict(current or {})
@@ -5376,6 +5451,7 @@ CREATE TABLE IF NOT EXISTS casier_mouvements_archive (row_id BIGSERIAL PRIMARY K
         """Applique une mise à jour partielle de l'état, filtrée selon le périmètre maquis de la session."""
         with self._lock:
             put_delta: dict[str, bool] = {}
+            payload.pop("_casiersDelta", None)
             raw_delta = payload.pop("_putDelta", None)
             if isinstance(raw_delta, dict):
                 put_delta = {str(k): bool(v) for k, v in raw_delta.items()}
@@ -5443,8 +5519,8 @@ CREATE TABLE IF NOT EXISTS casier_mouvements_archive (row_id BIGSERIAL PRIMARY K
                 )
                 _old_stock_snap_g: dict[tuple[str, str], int] = (
                     {(str(r.get("siteId", "")), str(r.get("article", "")).lower()): stock_total(r) for r in (current.get("stock") or []) if isinstance(r, dict)}
-                    if "stock" in payload else {}
                 )
+                _before_put_g = snapshot_before_put(current)
                 _mov_before_g = {
                     "ventes": _movement_bottle_map(current.get("ventes"), "vente"),
                     "stockEntrees": _movement_bottle_map(current.get("stockEntrees"), "entree"),
@@ -5456,21 +5532,11 @@ CREATE TABLE IF NOT EXISTS casier_mouvements_archive (row_id BIGSERIAL PRIMARY K
                     # Toujours fusionner par id (même superadmin) : un client scoped ou un
                     # instantané partiel ne doit jamais remplacer toute la table en RAM/PG.
                     if _key == "casiers":
-                        sanitized = []
-                        for row in (payload["casiers"] or []):
-                            if not isinstance(row, dict):
-                                continue
-                            cap = max(1, int(row.get("capacite") or 24))
-                            qte = int(row.get("quantiteActuelle") or 0)
-                            row = dict(row)
-                            row["quantiteActuelle"] = max(0, min(qte, cap))
-                            row["capacite"] = cap
-                            sanitized.append(row)
-                        current["casiers"] = merge_scoped_rows(
-                            current.get("casiers", []),
-                            sanitized,
+                        current["casiers"] = casier_sync.merge_casier_rows(
+                            current.get("casiers"),
+                            payload["casiers"],
+                            lambda r: row_effective_site_id(r, sid_list, set(sid_list)),
                             set(sid_list),
-                            sid_list,
                         )
                     elif _key == "ventes" and put_delta.get("ventes"):
                         current[_key] = merge_scoped_rows(
@@ -5526,6 +5592,9 @@ CREATE TABLE IF NOT EXISTS casier_mouvements_archive (row_id BIGSERIAL PRIMARY K
                     current["categories"] = payload.get("categories", DEFAULT_STATE["categories"])
                 if "nextId" in payload:
                     current["nextId"] = merge_next_id_dict(current.get("nextId", {}), payload.get("nextId"))
+                sync_casiers_after_put(
+                    current, _before_put_g, _mov_before_g, session, payload, put_delta, delta_rows,
+                )
 
                 auth_payload = payload.get("auth", {})
                 users_payload = auth_payload.get("users")
@@ -5670,8 +5739,8 @@ CREATE TABLE IF NOT EXISTS casier_mouvements_archive (row_id BIGSERIAL PRIMARY K
             )
             _old_stock_snap: dict[tuple[str, str], int] = (
                 {(str(r.get("siteId", "")), str(r.get("article", "")).lower()): stock_total(r) for r in (current.get("stock") or []) if isinstance(r, dict)}
-                if "stock" in payload else {}
             )
+            _before_put = snapshot_before_put(current)
             _mov_before = {
                 "ventes": _movement_bottle_map(current.get("ventes"), "vente"),
                 "stockEntrees": _movement_bottle_map(current.get("stockEntrees"), "entree"),
@@ -5751,6 +5820,13 @@ CREATE TABLE IF NOT EXISTS casier_mouvements_archive (row_id BIGSERIAL PRIMARY K
                                 sid_list,
                                 ventes=current.get("ventes", []),
                             )
+                    elif _key == "casiers":
+                        current[_key] = casier_sync.merge_casier_rows(
+                            current.get(_key),
+                            payload[_key],
+                            lambda r: row_effective_site_id(r, sid_list, allowed),
+                            allowed,
+                        )
                     elif _key == "stockChecks":
                         incoming_sc = sanitize_stock_checks_for_session(
                             payload[_key], session
@@ -5805,6 +5881,9 @@ CREATE TABLE IF NOT EXISTS casier_mouvements_archive (row_id BIGSERIAL PRIMARY K
             # merge_next_id_dict utilise max() : une serveuse peut augmenter nextId
             # mais jamais le diminuer → pas de risque de collision en autorisant tous les rôles
             current["nextId"] = merge_next_id_dict(current.get("nextId", {}), payload.get("nextId"))
+            sync_casiers_after_put(
+                current, _before_put, _mov_before, session, payload, put_delta, delta_rows,
+            )
 
             users_payload = payload.get("auth", {}).get("users")
             if isinstance(users_payload, list):
@@ -7535,6 +7614,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 self.send_json(HTTPStatus.OK, {"meta": store.meta(), "idempotent": True})
                 return
             payload = self.read_json()
+            sent_keys = set(payload) if isinstance(payload, dict) else set()
             put_delta_resp: dict[str, bool] = {}
             if isinstance(payload, dict) and isinstance(payload.get("_putDelta"), dict):
                 put_delta_resp = {str(k): bool(v) for k, v in payload["_putDelta"].items()}
@@ -7555,6 +7635,8 @@ class AppHandler(BaseHTTPRequestHandler):
                 _tb2.print_exc()
                 self.send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "La modification n'a pas pu être enregistrée (erreur interne). Réessayez."})
                 return
+            # Casiers bougés par le serveur : seules les lignes touchées repartent au client.
+            casiers_delta = payload.pop("_casiersDelta", None)
             audit_log(
                 "state_put",
                 {
@@ -7572,7 +7654,13 @@ class AppHandler(BaseHTTPRequestHandler):
             for _dk, _dv in put_delta_resp.items():
                 if _dv:
                     _resp_keys.discard(_dk)
-            self.send_json(HTTPStatus.OK, {k: v for k, v in updated.items() if k in _resp_keys})
+            if "casierMouvements" not in sent_keys:
+                _resp_keys.discard("casierMouvements")
+            response = {k: v for k, v in updated.items() if k in _resp_keys}
+            if casiers_delta is not None:
+                response.pop("casiers", None)
+                response["casiersDelta"] = casiers_delta
+            self.send_json(HTTPStatus.OK, response)
             return
         if parsed.path.startswith("/api/"):
             self.send_json(HTTPStatus.NOT_FOUND, {"error": "Route API introuvable. Verifiez que la derniere version du serveur est deployee."})
