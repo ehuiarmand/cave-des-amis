@@ -10769,6 +10769,8 @@ function renderOrdersManagement() {
 
 // Paiements Wave confirmes par le serveur (webhook signe), par id de commande.
 let wavePaymentsByOrder = {};
+// Especes annoncees par le client / confirmees par le personnel, par id de commande.
+let cashByOrder = {};
 let wavePaymentsFetchedAt = 0;
 let wavePaymentsSiteId = "";
 
@@ -10777,14 +10779,25 @@ function refreshWavePayments({ force = false } = {}) {
   if (!siteId || !sessionUser) return;
   const now = Date.now();
   if (!force && siteId === wavePaymentsSiteId && now - wavePaymentsFetchedAt < 20000) return;
-  if (siteId !== wavePaymentsSiteId) wavePaymentsByOrder = {};
+  if (siteId !== wavePaymentsSiteId) {
+    wavePaymentsByOrder = {};
+    cashByOrder = {};
+  }
   wavePaymentsFetchedAt = now;
   wavePaymentsSiteId = siteId;
-  apiRequest(`/api/wave/payments?site=${encodeURIComponent(siteId)}`)
+  return apiRequest(`/api/wave/payments?site=${encodeURIComponent(siteId)}`)
     .then((res) => {
+      if (siteId !== currentSiteId()) return;
       const next = res?.payments || {};
-      if (JSON.stringify(next) === JSON.stringify(wavePaymentsByOrder)) return;
+      const nextCash = res?.cash || {};
+      if (JSON.stringify([next, nextCash]) === JSON.stringify([wavePaymentsByOrder, cashByOrder])) return;
+      const newRequest = Object.entries(nextCash).find(([id, c]) => c.pending > 0 && c.pending !== cashByOrder[id]?.pending);
       wavePaymentsByOrder = next;
+      cashByOrder = nextCash;
+      if (newRequest) {
+        const order = recordsForSite(state.commandes).find((o) => String(o.id) === newRequest[0]);
+        showToast(`${order ? orderPhysicalTable(order) : `Commande #${newRequest[0]}`} : ${fmt(newRequest[1].pending)} FCFA à recevoir en espèces.`);
+      }
       renderOrders();
       if (document.getElementById("orders-management-table")) renderOrdersManagement();
     })
@@ -10799,8 +10812,43 @@ function waveAmountDue(order, orderTotal) {
 
 function waveBadgeHtml(order) {
   const info = wavePaymentsByOrder[String(order?.id)];
-  if (!info || !(Number(info.paidAmount) > 0)) return "";
-  return ` <span class="badge badge-green" title="Paiement Wave confirme : encaisser en mode Wave">Wave paye : ${fmt(info.paidAmount)} FCFA</span>`;
+  const cashHtml = cashBadgeHtml(order);
+  if (!info || !(Number(info.paidAmount) > 0)) return cashHtml;
+  return ` <span class="badge badge-green" title="Paiement Wave confirme : encaisser en mode Wave">Wave paye : ${fmt(info.paidAmount)} FCFA</span>${cashHtml}`;
+}
+
+function cashBadgeHtml(order) {
+  const cash = cashByOrder[String(order?.id)];
+  if (!cash) return "";
+  const id = escapeHtml(String(order.id));
+  let html = "";
+  if (cash.waveAnnounced > 0) html += ` <span class="badge badge-amber" title="Verifiez la confirmation sur le telephone du client">Wave annonce : ${fmt(cash.waveAnnounced)} FCFA (a verifier)</span>`;
+  if (cash.pending > 0) html += ` <button type="button" class="mini-btn" data-cash-confirm="${id}">Confirmer ${fmt(cash.pending)} FCFA en espèces</button>`;
+  if (cash.confirmed > 0) html += ` <span class="badge badge-green">Espèces reçues : ${fmt(cash.confirmed)} FCFA</span> <button type="button" class="mini-btn" data-cash-cancel="${id}">Annuler les espèces</button>`;
+  return html;
+}
+
+async function updateCashPayment(orderId, action) {
+  const order = recordsForSite(state.commandes).find((item) => item.id === orderId);
+  const cash = cashByOrder[String(orderId)];
+  if (!order || !cash) return;
+  const confirming = action === "confirm";
+  const amount = confirming ? cash.pending : cash.confirmed;
+  if (!window.confirm(confirming
+    ? `Avez-vous bien reçu ${fmt(amount)} FCFA en espèces de ${orderPhysicalTable(order)} ?`
+    : `Annuler la réception de ${fmt(amount)} FCFA en espèces pour ${orderPhysicalTable(order)} ?`)) return;
+  try {
+    await apiRequest(`/api/cash/${action}`, {
+      method: "POST",
+      body: JSON.stringify({ site: order.siteId || currentSiteId(), order: orderId, amount }),
+    });
+  } finally {
+    await refreshWavePayments({ force: true });
+  }
+  showToast(confirming ? `${fmt(amount)} FCFA en espèces confirmés.` : "Réception des espèces annulée.");
+  // Tout est reçu : ouvre l'encaissement déjà rempli.
+  const received = (Number(wavePaymentsByOrder[String(orderId)]?.paidAmount) || 0) + (cashByOrder[String(orderId)]?.confirmed || 0);
+  if (confirming && received >= orderTotal(order)) openFinalizeDialog(orderId);
 }
 
 function renderOrders() {
@@ -15033,6 +15081,7 @@ function startLiveSync() {
   clearInterval(liveSyncTimer);
   liveSyncTimer = window.setInterval(() => {
     syncStateSilently().catch(() => {});
+    refreshWavePayments(); // limite a un appel toutes les 20 s
   }, 4000);
 }
 
@@ -18169,6 +18218,13 @@ async function finalizeOrder(orderId = activeOrderId) {
   if (waveEntered < wavePaid && !window.confirm(
     `Attention : ${fmt(wavePaid)} FCFA ont déjà été payés par Wave pour cette commande, mais vous encaissez ${fmt(waveEntered)} FCFA en Wave.\n\nLa caisse risque d'être fausse. Encaisser quand même ?`,
   )) return;
+  const cashReceived = Math.min(cashByOrder[String(oid)]?.confirmed || 0, Math.round(orderTotal) - wavePaid);
+  const cashEntered = paymentMix.details
+    .filter((item) => item.method === "Espèces")
+    .reduce((sum, item) => sum + item.amount, 0);
+  if (cashEntered < cashReceived && !window.confirm(
+    `Attention : ${fmt(cashReceived)} FCFA en espèces ont été confirmés pour cette commande, mais vous encaissez ${fmt(cashEntered)} FCFA en espèces.\n\nEncaisser quand même ?`,
+  )) return;
   const siteId = order.siteId || currentSiteId();
   const neededByArticle = {};
   for (const line of order.lignes) {
@@ -18431,11 +18487,13 @@ function openFinalizeDialog(orderId = activeOrderId) {
   const resteEl = document.getElementById("pay-reste-preview");
   if (resteEl) { resteEl.textContent = `Reste ${fmt(orderTotal)} FCFA`; resteEl.style.color = "#ff8e82"; }
   const wavePaid = waveAmountDue(order, orderTotal);
-  if (wavePaid > 0) {
-    const waveInput = document.getElementById("pay-wave");
-    waveInput.value = String(wavePaid);
-    waveInput.dispatchEvent(new Event("input", { bubbles: true }));
-  }
+  const cashReceived = Math.min(cashByOrder[String(orderId)]?.confirmed || 0, Math.round(orderTotal) - wavePaid);
+  [["pay-wave", wavePaid], ["pay-cash", cashReceived]].forEach(([id, amount]) => {
+    if (!(amount > 0)) return;
+    const input = document.getElementById(id);
+    input.value = String(amount);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
   refreshWavePayments({ force: true });
   openModal("modal-finalize");
 }
@@ -25438,6 +25496,12 @@ document.getElementById("fab-btn").addEventListener("click", () => {
     const printTicket = event.target.closest("[data-print-order]");
     if (printTicket) {
       printOrderTicket(Number(printTicket.dataset.printOrder));
+      return;
+    }
+    const cashBtn = event.target.closest("[data-cash-confirm], [data-cash-cancel]");
+    if (cashBtn) {
+      const { cashConfirm, cashCancel } = cashBtn.dataset;
+      updateCashPayment(Number(cashConfirm || cashCancel), cashConfirm ? "confirm" : "cancel").catch(handleApiError);
       return;
     }
     const waOrderBtn = event.target.closest("[data-wa-order]");

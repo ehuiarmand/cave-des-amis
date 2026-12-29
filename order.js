@@ -59,24 +59,70 @@ function getParams() {
   }
 }
 
-/** Bouton Wave d'une commande non reglee (montant restant = total - deja paye via Wave). */
-function waveOrderActionHtml(order) {
+/** Paiement d'une commande non reglee : montants recus, puis choix Wave / especes / les deux. */
+function paymentActionHtml(order) {
+  const pay = order.payment;
+  if (order.paid || !pay) return "";
   const mode = customerState.wave?.mode;
-  if (order.paid || !mode) return "";
+  const id = escapeHtml(String(order.id));
+  const info = (text) => `<p class="list-item-sub" style="color:#1976d2;font-weight:700">${text}</p>`;
   const wavePaid = Number(order.wavePaid) || 0;
-  const remaining = Math.round((Number(order.total) || 0) - wavePaid);
-  const paidHtml = wavePaid > 0
-    ? `<p class="list-item-sub" style="color:#1976d2;font-weight:700">Paye via Wave : ${fmt(wavePaid)} FCFA</p>`
-    : "";
-  if (remaining <= 0) return paidHtml;
-  if (mode === "checkout") {
-    return `${paidHtml}<button type="button" class="btn btn-wave" data-wave-pay="${escapeHtml(String(order.id))}">Payer ${fmt(remaining)} FCFA avec Wave</button>`;
+  let html = "";
+  if (wavePaid > 0) html += info(`Paye via Wave : ${fmt(wavePaid)} FCFA`);
+  if (pay.cashConfirmed > 0) html += info(`Especes recues : ${fmt(pay.cashConfirmed)} FCFA`);
+  if (pay.cashPending > 0) {
+    html += `<p class="list-item-sub">Especes a remettre au serveur : <strong>${fmt(pay.cashPending)} FCFA</strong> — en attente de sa confirmation.</p>`;
   }
-  if (mode === "merchant" && customerState.wave.merchantUrl) {
-    return `${paidHtml}<a class="btn btn-wave" href="${escapeHtml(customerState.wave.merchantUrl)}" rel="noopener">Payer avec Wave</a>
-      <p class="list-item-sub">Montant a saisir : <strong>${fmt(remaining)} FCFA</strong>. Montrez la confirmation Wave au serveur.</p>`;
+  if (mode && (pay.method === "wave" || pay.method === "both") && pay.waveDue > 0) {
+    html += mode === "checkout"
+      ? `<button type="button" class="btn btn-wave" data-wave-pay="${id}">Payer ${fmt(pay.waveDue)} FCFA avec Wave</button>`
+      : `<a class="btn btn-wave" href="${escapeHtml(customerState.wave.merchantUrl || "")}" rel="noopener">Payer avec Wave</a>
+      <p class="list-item-sub">Montant a saisir : <strong>${fmt(pay.waveDue)} FCFA</strong>. Montrez la confirmation Wave au serveur.</p>`;
   }
-  return paidHtml;
+  if (pay.remaining <= 0) return html;
+  const choice = (method, label) => `<button type="button" class="btn ${pay.method === method ? "btn-primary" : "btn-outline"}" style="width:auto;padding:8px 16px" aria-pressed="${pay.method === method}" data-pay-choice="${method}" data-order-id="${id}">${label}</button>`;
+  html += `<p class="list-item-sub"><strong>${pay.method ? "Mode de paiement choisi" : "Comment souhaitez-vous payer ?"}</strong></p>
+    <div style="display:flex;flex-wrap:wrap;gap:8px">
+      ${mode ? choice("wave", "Wave") : ""}${choice("cash", "Especes")}${mode && pay.remaining > 1 ? choice("both", "Les deux") : ""}
+    </div>`;
+  if (mode && pay.remaining > 1) {
+    html += `<div class="hidden" data-both-form="${id}" style="margin-top:6px">
+      <label for="cash-part-${id}">Part en especes (FCFA)</label>
+      <div style="display:flex;gap:8px">
+        <input id="cash-part-${id}" type="number" min="1" max="${pay.remaining - 1}" inputmode="numeric" placeholder="ex : 1000">
+        <button type="button" class="btn btn-primary" style="width:auto" data-both-submit="${id}">Valider</button>
+      </div>
+      <p class="list-item-sub">Le reste sera paye avec Wave.</p>
+    </div>`;
+  }
+  return html;
+}
+
+async function choosePayment(orderId, method, cash, button) {
+  const feedback = document.getElementById("customer-feedback");
+  const table = document.getElementById("customer-table")?.value.trim() || customerState.table || customerState.alias || "Comptoir";
+  const client = (document.getElementById("customer-name")?.value.trim() || loadSavedClientName() || "").toUpperCase();
+  if (button) button.disabled = true;
+  feedback.textContent = "";
+  try {
+    await customerApi("/api/public/payment/choice", {
+      method: "POST",
+      body: JSON.stringify({ siteId: customerState.siteId, orderId: Number(orderId), table, client, method, cash }),
+    });
+    await loadCustomerOrders();
+  } catch (error) {
+    if (button) button.disabled = false;
+    feedback.style.color = "";
+    feedback.textContent = error.message;
+    feedback.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+}
+
+/** Rafraichit la confirmation du serveur sans effacer un montant en cours de saisie. */
+function pollPendingPayment() {
+  if (document.hidden || document.getElementById("customer-sent-orders")?.contains(document.activeElement)) return;
+  if (!customerState.sentOrders.some((order) => !order.paid && order.payment?.method)) return;
+  loadCustomerOrders().catch(() => {});
 }
 
 async function startWavePayment(orderId, button) {
@@ -289,7 +335,7 @@ function renderSentOrders() {
         </div>
         <span class="badge ${order.paid ? "badge-green" : "badge-amber"}">${order.paid ? "Reglee" : "A regler"}</span>
       </div>
-      ${waveOrderActionHtml(order)}
+      ${paymentActionHtml(order)}
       ${lines ? `<button type="button" class="btn btn-outline" style="font-size:12px;padding:4px 10px;width:auto;align-self:flex-start" onclick="var d=document.getElementById('${detailId}');d.style.display=d.style.display==='none'?'block':'none';this.textContent=d.style.display==='none'?'Voir details':'Masquer details'">Voir details</button>
       <div id="${detailId}" class="customer-order-lines" style="display:none">${lines}</div>` : ""}
     </article>`;
@@ -470,8 +516,25 @@ async function initCustomer() {
 
   document.getElementById("customer-sent-orders")?.addEventListener("click", (event) => {
     const waveBtn = event.target.closest("[data-wave-pay]");
-    if (waveBtn) startWavePayment(waveBtn.dataset.wavePay, waveBtn);
+    if (waveBtn) { startWavePayment(waveBtn.dataset.wavePay, waveBtn); return; }
+    const choiceBtn = event.target.closest("[data-pay-choice]");
+    if (choiceBtn) {
+      const { payChoice, orderId } = choiceBtn.dataset;
+      if (payChoice === "both") {
+        document.querySelector(`[data-both-form="${CSS.escape(orderId)}"]`)?.classList.remove("hidden");
+        document.getElementById(`cash-part-${orderId}`)?.focus();
+      } else {
+        choosePayment(orderId, payChoice, 0, choiceBtn);
+      }
+      return;
+    }
+    const bothBtn = event.target.closest("[data-both-submit]");
+    if (bothBtn) {
+      const orderId = bothBtn.dataset.bothSubmit;
+      choosePayment(orderId, "both", Math.floor(Number(document.getElementById(`cash-part-${orderId}`)?.value) || 0), bothBtn);
+    }
   });
+  window.setInterval(pollPendingPayment, 15000);
   document.getElementById("send-order-btn").addEventListener("click", sendOrder);
   document.getElementById("new-customer-order-btn").addEventListener("click", resetForNextOrder);
   let nameDebounce = null;

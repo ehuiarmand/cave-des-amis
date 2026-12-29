@@ -54,3 +54,9 @@ deploy.local.env
 # Registre des paiements Wave (donnees de prod)
 wave_payments.json
 wave_payments.json.tmp
+cash_payments.json
+cash_payments.json.tmp
+
+# Exports d etat et logs de debug (donnees reelles, ne pas versionner)
+maquis_manager_*.json
+debug-*.log

@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import server  # noqa: E402
+import cash_pay  # noqa: E402
 import wave_pay  # noqa: E402
 
 SECRET = "wave_sn_WHS_test_secret"
@@ -136,6 +137,8 @@ class HttpTests(unittest.TestCase):
         cls.env.start()
         cls.store_patch = mock.patch.object(server, "wave_store", wave_pay.WavePaymentStore(Path(cls.tmp.name) / "wave.json"))
         cls.store_patch.start()
+        cls.cash_patch = mock.patch.object(server, "cash_store", cash_pay.CashPaymentStore(Path(cls.tmp.name) / "cash.json"))
+        cls.cash_patch.start()
         with server.store._lock:
             server.store._state.setdefault("sites", []).append({"id": SITE, "nom": "Maquis Test"})
             server.store._state.setdefault("commandes", []).insert(0, {
@@ -158,6 +161,7 @@ class HttpTests(unittest.TestCase):
             server.store._state["commandes"] = [o for o in server.store._state["commandes"] if o.get("id") != ORDER_ID]
             server.store._state["sites"] = [s for s in server.store._state["sites"] if s.get("id") != SITE]
         cls.store_patch.stop()
+        cls.cash_patch.stop()
         cls.env.stop()
         cls.tmp.cleanup()
 
@@ -197,6 +201,36 @@ class HttpTests(unittest.TestCase):
             {"Content-Type": "application/x-www-form-urlencoded"},
         )
         self.assertEqual(resp.status, 403)
+
+    def test_cash_flow_over_http(self):
+        js = {"Content-Type": "application/json"}
+        def choice(client):
+            return self.request("POST", "/api/public/payment/choice", json.dumps({
+                "siteId": SITE, "orderId": ORDER_ID, "table": "Table 4", "client": client, "method": "cash"}).encode(), js)
+        def confirm(headers):
+            return self.request("POST", "/api/cash/confirm", json.dumps({
+                "site": SITE, "order": ORDER_ID, "amount": pending}).encode(), {**js, **headers})
+        pending = 1
+        self.assertEqual(choice("AUTRE")[0].status, 404)
+        with mock.patch.object(wave_pay, "retrieve_checkout_session", side_effect=lambda s, i: server.wave_store.get_session(i) and {
+            "id": i, "amount": server.wave_store.get_session(i)["amount"], "currency": "XOF",
+            "client_reference": server.wave_store.get_session(i)["clientReference"], "checkout_status": "open", "payment_status": "processing",
+        }), mock.patch.object(wave_pay, "expire_checkout_session"):
+            resp, data = choice("KOFFI")
+        self.assertEqual(resp.status, 200, data)
+        pending = json.loads(data)["payment"]["cashPending"]
+        self.assertGreater(pending, 0)
+        self.assertEqual(confirm({})[0].status, 401)  # le client ne peut pas confirmer lui-même
+        for sites, csrf, expected in (([SITE], "faux", 403), (["autre"], None, 403), ([SITE], None, 200), ([SITE], None, 409)):
+            token = server.sessions.create("awa", "serveuse", sites)
+            session = server.sessions.get(token)
+            headers = {"Cookie": f"maquis_manager_session={token}", "X-CSRF-Token": csrf or session["csrfToken"]}
+            resp, data = confirm(headers)
+            self.assertEqual(resp.status, expected, data)
+        resp, data = self.request("POST", "/ticket/payment-choice", f"site={SITE}&order={ORDER_ID}&t=faux&method=cash".encode(),
+                                  {"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(resp.status, 403)
+        server.cash_store.cancel(SITE, ORDER_ID, "")
 
     def test_webhook_signed_marks_paid(self):
         ref = f"{SITE}:{ORDER_ID}:hook"
@@ -240,6 +274,7 @@ class DoublePaymentTests(unittest.TestCase):
         for p in (
             mock.patch.dict(os.environ, {"WAVE_API_KEY": "k", "WAVE_PUBLIC_BASE_URL": "https://maquis.example"}),
             mock.patch.object(server, "wave_store", wave_pay.WavePaymentStore(Path(self.tmp.name) / "w.json")),
+            mock.patch.object(server, "cash_store", cash_pay.CashPaymentStore(Path(self.tmp.name) / "c.json")),
             mock.patch.object(server, "audit_log"),
             mock.patch.object(wave_pay, "create_checkout_session", side_effect=create),
             mock.patch.object(wave_pay, "retrieve_checkout_session", side_effect=retrieve),
@@ -284,6 +319,47 @@ class DoublePaymentTests(unittest.TestCase):
         self.assertEqual(self.expired, ["cos-1"])
         self.assertEqual(self.start(3000)[0], self.start(3000)[0])
         self.assertEqual(len(self.remote), 2)
+
+    def test_both_only_asks_wave_for_its_part(self):
+        ctx = {"total": 2000, "paid": False}
+        view, error = self.handler.payment_choose(SITE, 7, ctx, "both", 500)
+        self.assertIsNone(error)
+        self.assertEqual((view["cashPending"], view["waveDue"]), (500, 1500))
+        self.start(2000)
+        self.assertEqual(self.remote["cos-1"]["amount"], "1500")
+
+    def test_cash_choice_closes_open_wave_request(self):
+        self.start(2000)
+        self.assertIsNone(self.handler.payment_choose(SITE, 7, {"total": 2000, "paid": False}, "cash", 0)[1])
+        self.assertEqual(self.expired, ["cos-1"])
+        self.assertIsNone(self.start(2000)[0])
+
+
+class CashStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "c.json"
+        self.store = cash_pay.CashPaymentStore(self.path)
+
+    def test_cash_needs_staff_confirmation(self):
+        view = self.store.choose(SITE, 7, "k", 2000, 0, "cash")
+        self.assertEqual((view["cashPending"], view["cashConfirmed"]), (2000, 0))
+        with self.assertRaises(ValueError):
+            self.store.confirm(SITE, 7, "k", 2500, 0, 2000, "awa")  # total modifié entre-temps
+        view = self.store.confirm(SITE, 7, "k", 2000, 0, 2000, "awa")
+        self.assertEqual((view["remaining"], view["cashConfirmed"]), (0, 2000))
+        again = cash_pay.CashPaymentStore(self.path)
+        self.assertEqual(again.view(SITE, 7, "k", 3000, 0)["remaining"], 1000)
+        self.assertEqual(again.view(SITE, 7, "autre-commande", 3000, 0)["cashConfirmed"], 0)
+        self.assertEqual(self.store.cancel(SITE, 7, "k"), 2000)
+
+    def test_invalid_amounts(self):
+        for cash in (0, -5, 2000, 9999):
+            with self.assertRaises(ValueError):
+                self.store.choose(SITE, 7, "k", 2000, 0, "both", cash)
+        with self.assertRaises(ValueError):
+            self.store.choose(SITE, 7, "k", 2000, 0, "carte")
 
 
 if __name__ == "__main__":

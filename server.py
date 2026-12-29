@@ -29,6 +29,7 @@ from urllib.parse import parse_qs, quote, urlparse, urlencode
 from urllib.request import Request, urlopen
 
 import license as mm_license
+import cash_pay
 import wave_pay
 
 try:
@@ -3475,47 +3476,73 @@ def _wave_message_html(title: str, message: str) -> str:
 
 
 def _verify_commande_wave_html(
-    site_id: str, order_id: int, token: str, info: dict[str, Any], wave_paid: int, wave_flag: str
+    site_id: str, order_id: int, token: str, info: dict[str, Any], wave_paid: int, wave_flag: str,
+    payment: dict[str, Any], pay_error: str = "",
 ) -> str:
-    """Bloc Wave de la page ticket : montant déjà payé, bouton de paiement, retour de Wave."""
+    """Bloc paiement de la page ticket : choix Wave / espèces / les deux, montants déjà reçus."""
     def fmt_amount(n: Any) -> str:
         return f"{float(n or 0):,.0f}".replace(",", " ")
 
+    hidden = (
+        f"<input type=\"hidden\" name=\"site\" value=\"{escape_html(site_id)}\">"
+        f"<input type=\"hidden\" name=\"order\" value=\"{order_id}\">"
+        f"<input type=\"hidden\" name=\"t\" value=\"{escape_html(token)}\">"
+    )
     parts: list[str] = []
+    if pay_error:
+        parts.append(f"<p class=\"wave-note wave-err\">{escape_html(pay_error)}</p>")
     if wave_flag == "ok" and wave_paid <= 0:
         parts.append("<p class=\"wave-note\">Paiement Wave en cours de confirmation. Actualisez dans quelques secondes.</p>")
     elif wave_flag == "err":
         parts.append("<p class=\"wave-note wave-err\">Le paiement Wave n'a pas abouti. Vous pouvez réessayer.</p>")
     if wave_paid > 0:
         parts.append(f"<p class=\"wave-paid\">Payé via Wave : {fmt_amount(wave_paid)} FCFA</p>")
-    remaining = int(round(float(info.get("total") or 0))) - wave_paid
-    if not info.get("paid") and remaining > 0:
+    if not info.get("paid"):
+        method = payment["method"]
+        pending, wave_due, remaining = payment["cashPending"], payment["waveDue"], payment["remaining"]
+        if payment["cashConfirmed"] > 0:
+            parts.append(f"<p class=\"wave-paid\">Espèces reçues : {fmt_amount(payment['cashConfirmed'])} FCFA</p>")
+        if pending > 0:
+            parts.append(
+                f"<p class=\"wave-note\">Espèces à remettre au serveur : <strong>{fmt_amount(pending)} FCFA</strong>"
+                "<br>En attente de sa confirmation.</p>"
+            )
         mode = wave_pay.public_info(site_id).get("mode")
-        btn_style = (
-            "display:inline-block;margin-top:12px;padding:12px 22px;border:none;border-radius:24px;"
-            "background:#1dc8ff;color:#fff;font-weight:800;font-size:16px;text-decoration:none;cursor:pointer"
-        )
-        if mode == "checkout":
-            parts.append(
-                "<form method=\"post\" action=\"/wave/pay\">"
-                f"<input type=\"hidden\" name=\"site\" value=\"{escape_html(site_id)}\">"
-                f"<input type=\"hidden\" name=\"order\" value=\"{order_id}\">"
-                f"<input type=\"hidden\" name=\"t\" value=\"{escape_html(token)}\">"
-                f"<button type=\"submit\" style=\"{btn_style}\">Payer {fmt_amount(remaining)} FCFA avec Wave</button>"
-                "</form>"
-            )
-        elif mode == "merchant":
-            parts.append(
-                f"<a href=\"{escape_html(wave_pay.merchant_url(site_id))}\" rel=\"noopener\" style=\"{btn_style}\">Payer avec Wave</a>"
-                f"<p class=\"wave-note\">Montant à saisir : <strong>{fmt_amount(remaining)} FCFA</strong>. "
-                "Montrez la confirmation Wave au serveur.</p>"
-            )
+        if mode and method in ("wave", "both") and wave_due > 0:
+            if mode == "checkout":
+                parts.append(
+                    f"<form method=\"post\" action=\"/wave/pay\">{hidden}"
+                    f"<button type=\"submit\" class=\"pay-wave\">Payer {fmt_amount(wave_due)} FCFA avec Wave</button></form>"
+                )
+            else:
+                parts.append(
+                    f"<a href=\"{escape_html(wave_pay.merchant_url(site_id))}\" rel=\"noopener\" class=\"pay-wave\">Payer avec Wave</a>"
+                    f"<p class=\"wave-note\">Montant à saisir : <strong>{fmt_amount(wave_due)} FCFA</strong>. "
+                    "Montrez la confirmation Wave au serveur.</p>"
+                )
+        if remaining > 0:
+            choice = f"<form method=\"post\" action=\"/ticket/payment-choice\" class=\"pay-form\">{hidden}"
+            parts.append(f"<p class=\"wave-note\"><strong>{'Changer de mode' if method else 'Comment souhaitez-vous payer ?'}</strong></p>")
+            if mode:
+                parts.append(f"{choice}<button name=\"method\" value=\"wave\">Wave</button></form>")
+            parts.append(f"{choice}<button name=\"method\" value=\"cash\">Espèces</button></form>")
+            if mode and remaining > 1:
+                parts.append(
+                    f"{choice}<label>Les deux — part en espèces (FCFA)<br>"
+                    f"<input type=\"number\" name=\"cash\" min=\"1\" max=\"{remaining - 1}\" inputmode=\"numeric\" required></label> "
+                    "<button name=\"method\" value=\"both\">Valider</button></form>"
+                )
     if not parts:
         return ""
     return (
         "<div style=\"margin-top:14px;padding-top:12px;border-top:1px dashed #ccc\">"
         "<style>.wave-note{font-size:13px;color:#555}.wave-err{color:#c54f41}"
-        ".wave-paid{font-weight:800;color:#1976d2}</style>" + "".join(parts) + "</div>"
+        ".wave-paid{font-weight:800;color:#1976d2}"
+        ".pay-wave{display:inline-block;margin-top:12px;padding:12px 22px;border:none;border-radius:24px;"
+        "background:#1dc8ff;color:#fff;font-weight:800;font-size:16px;text-decoration:none;cursor:pointer}"
+        ".pay-form{margin:8px 0;font-size:13px}.pay-form button{padding:11px 20px;border:1px solid #999;border-radius:24px;"
+        "background:#fff;font-weight:700;font-size:15px;cursor:pointer}"
+        ".pay-form input[type=number]{width:120px;padding:10px;font-size:16px;margin:6px 0}</style>" + "".join(parts) + "</div>"
     )
 
 
@@ -4990,8 +5017,13 @@ CREATE TABLE IF NOT EXISTS casier_mouvements_archive (row_id BIGSERIAL PRIMARY K
                 if not client_label or order is None or order.get("table") != label or order.get("client") != client_label:
                     return None
             info = order_verify_status(self._state, site_id, order_id) or {}
+            row = next((
+                o for o in self._state.get("commandes", []) or []
+                if str(o.get("siteId", "")) == site_id and int(o.get("id") or -1) == order_id
+            ), None) or {}
             return {
                 "siteName": str(site.get("nom") or ""),
+                "orderKey": str(row.get("createdAt") or ""),
                 "paid": bool(info.get("paid")),
                 "total": float(info.get("total") or 0),
                 "status": str(info.get("status") or ""),
@@ -6059,6 +6091,14 @@ store = DataStore(DATA_FILE)
 wave_store = wave_pay.WavePaymentStore(Path(os.environ.get("MAQUIS_WAVE_STORE", "").strip() or (BASE_DIR / "wave_payments.json")))
 # Une seule création de demande à la fois : deux clics simultanés ne doivent pas ouvrir deux paiements.
 wave_checkout_lock = threading.Lock()
+# Choix de paiement du client et espèces confirmées par le personnel (cf. cash_pay.py).
+cash_store = cash_pay.CashPaymentStore(Path(os.environ.get("MAQUIS_CASH_STORE", "").strip() or (BASE_DIR / "cash_payments.json")))
+
+
+def order_payment_view(site_id: str, order_id: int, ctx: dict[str, Any]) -> dict[str, Any]:
+    """Reste à payer d'une commande, réparti entre Wave et espèces."""
+    wave_paid = int(wave_store.order_summary(site_id, order_id).get("paidAmount") or 0)
+    return cash_store.view(site_id, order_id, str(ctx.get("orderKey") or ""), float(ctx.get("total") or 0), wave_paid)
 sessions = SessionManager(absolute_seconds=SESSION_ABSOLUTE_SECONDS, idle_seconds=SESSION_IDLE_SECONDS)
 
 
@@ -6161,6 +6201,12 @@ class AppHandler(BaseHTTPRequestHandler):
             for o in result.get("orders", []):
                 if not o.get("paid") and isinstance(o.get("id"), int):
                     o["wavePaid"] = int((wave_by_order.get(o["id"]) or {}).get("paidAmount") or 0)
+                    ctx = store.wave_order_context(site_id, o["id"])
+                    if ctx and not ctx["paid"]:
+                        o["payment"] = order_payment_view(site_id, o["id"], ctx)
+                        received = min(float(o.get("total") or 0), o["wavePaid"] + o["payment"]["cashConfirmed"])
+                        result["totalDue"] -= received
+                        result["totalPaid"] += received
             result["wave"] = wave_pay.public_info(site_id)
             self.send_json(HTTPStatus.OK, result)
             return
@@ -6176,7 +6222,18 @@ class AppHandler(BaseHTTPRequestHandler):
                 self.send_json(HTTPStatus.FORBIDDEN, {"error": "Accès refusé."})
                 return
             summaries = wave_store.site_summaries(site_id)
-            self.send_json(HTTPStatus.OK, {"payments": {str(k): v for k, v in summaries.items()}})
+            cash: dict[str, dict[str, int]] = {}
+            merchant = wave_pay.public_info(site_id).get("mode") == "merchant"
+            for oid in cash_store.order_ids(site_id):
+                ctx = store.wave_order_context(site_id, oid)
+                if ctx is None or ctx["paid"] or ctx["total"] <= 0:
+                    continue
+                view = order_payment_view(site_id, oid, ctx)
+                # Lien marchand : Wave ne confirme rien au serveur, le personnel doit vérifier.
+                announced = view["waveDue"] if merchant and view["method"] in ("wave", "both") else 0
+                if view["cashPending"] or view["cashConfirmed"] or announced:
+                    cash[str(oid)] = {"pending": view["cashPending"], "confirmed": view["cashConfirmed"], "waveAnnounced": announced}
+            self.send_json(HTTPStatus.OK, {"payments": {str(k): v for k, v in summaries.items()}, "cash": cash})
             return
         if get_path == "/sso":
             # SSO désactivé tant que le portail n'est pas configuré avec un secret propre :
@@ -6460,7 +6517,10 @@ class AppHandler(BaseHTTPRequestHandler):
                 self.send_html(HTTPStatus.NOT_FOUND, _verify_commande_html(None, order_id, None))
                 return
             wave_paid = int(wave_store.order_summary(site_id, order_id).get("paidAmount") or 0)
-            wave_html = _verify_commande_wave_html(site_id, order_id, token, info, wave_paid, wave_flag)
+            ctx = store.wave_order_context(site_id, order_id) or {}
+            payment = order_payment_view(site_id, order_id, ctx)
+            pay_error = "Choix de paiement impossible. Vérifiez le montant ou adressez-vous au serveur." if (query.get("pay") or [""])[0] == "err" else ""
+            wave_html = _verify_commande_wave_html(site_id, order_id, token, info, wave_paid, wave_flag, payment, pay_error)
             self.send_html(HTTPStatus.OK, _verify_commande_html(info["siteName"], order_id, info, wave_html))
             return
         if get_path == "/api/table-verify-link":
@@ -6755,6 +6815,95 @@ class AppHandler(BaseHTTPRequestHandler):
                 self.send_json(HTTPStatus.BAD_REQUEST, {"error": error})
                 return
             self.send_json(HTTPStatus.OK, {"ok": True, "url": url})
+            return
+        if post_path == "/api/public/payment/choice":
+            if not public_order_rate_limit_check(self.client_ip()):
+                self.send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "Trop de demandes. Réessayez dans quelques instants."})
+                return
+            payload = self.read_json()
+            site_id = str(payload.get("siteId", "")).strip()
+            try:
+                order_id = int(payload.get("orderId"))
+                cash_amount = int(payload.get("cash") or 0)
+            except (TypeError, ValueError):
+                self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Commande ou montant invalide."})
+                return
+            ctx = store.wave_order_context(
+                site_id, order_id, table=str(payload.get("table", "")).strip()[:80], client=str(payload.get("client", "")).strip()[:80]
+            ) if site_id else None
+            if ctx is None:
+                self.send_json(HTTPStatus.NOT_FOUND, {"error": "Commande introuvable."})
+                return
+            view, error = self.payment_choose(site_id, order_id, ctx, str(payload.get("method", "")), cash_amount)
+            if error:
+                self.send_json(HTTPStatus.BAD_REQUEST, {"error": error})
+                return
+            self.send_json(HTTPStatus.OK, {"ok": True, "payment": view})
+            return
+        if post_path == "/ticket/payment-choice":
+            # Formulaire de la page ticket : même jeton HMAC que /wave/pay.
+            if not public_order_rate_limit_check(self.client_ip()):
+                self.send_html(HTTPStatus.TOO_MANY_REQUESTS, _wave_message_html("Patientez", "Trop de demandes. Réessayez dans quelques instants."))
+                return
+            form = parse_qs(self.read_raw_body(4096).decode("utf-8", errors="replace"))
+            site_id = str((form.get("site") or [""])[0]).strip()
+            token = str((form.get("t") or [""])[0]).strip()
+            try:
+                order_id = int((form.get("order") or [""])[0])
+                cash_amount = int((form.get("cash") or ["0"])[0])
+            except (TypeError, ValueError):
+                self.send_html(HTTPStatus.BAD_REQUEST, _wave_message_html("Paiement", "Montant invalide."))
+                return
+            expected = qr_verify_token(store.qr_verify_secret(), site_id, f"order:{order_id}") if site_id else ""
+            if not expected or not hmac.compare_digest(expected, token):
+                self.send_html(HTTPStatus.FORBIDDEN, _wave_message_html("Accès refusé", "Lien de paiement invalide."))
+                return
+            ctx = store.wave_order_context(site_id, order_id)
+            if ctx is None:
+                self.send_html(HTTPStatus.NOT_FOUND, _wave_message_html("Introuvable", "Commande introuvable."))
+                return
+            _view, error = self.payment_choose(site_id, order_id, ctx, str((form.get("method") or [""])[0]), cash_amount)
+            back = {"site": site_id, "order": order_id, "t": token}
+            if error:
+                back["pay"] = "err"
+            self.send_redirect("/verify-commande?" + urlencode(back))
+            return
+        if post_path in ("/api/cash/confirm", "/api/cash/cancel"):
+            session = self.require_session()
+            if session is None:
+                return
+            if not self.require_csrf(session):
+                return
+            payload = self.read_json()
+            site_id = str(payload.get("site", "")).strip()
+            if not session_is_superadmin(session, all_site_ids=store.all_site_ids()) and site_id not in (session.get("allowedSiteIds") or []):
+                self.send_json(HTTPStatus.FORBIDDEN, {"error": "Accès refusé."})
+                return
+            try:
+                order_id = int(payload.get("order"))
+                amount = int(payload.get("amount") or 0)
+            except (TypeError, ValueError):
+                self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Commande ou montant invalide."})
+                return
+            ctx = store.wave_order_context(site_id, order_id)
+            if ctx is None or ctx["paid"] or ctx["total"] <= 0:
+                self.send_json(HTTPStatus.NOT_FOUND, {"error": "Commande introuvable ou déjà encaissée."})
+                return
+            username = str(session.get("username", ""))
+            if post_path == "/api/cash/cancel":
+                amount = cash_store.cancel(site_id, order_id, ctx["orderKey"])
+            else:
+                wave_paid = int(wave_store.order_summary(site_id, order_id).get("paidAmount") or 0)
+                try:
+                    cash_store.confirm(site_id, order_id, ctx["orderKey"], ctx["total"], wave_paid, amount, username)
+                except ValueError as exc:
+                    self.send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                    return
+            audit_log(
+                "cash_payment_cancelled" if post_path == "/api/cash/cancel" else "cash_payment_confirmed",
+                {"ip": self.client_ip(), "username": username, "siteId": site_id, "orderId": order_id, "amount": amount},
+            )
+            self.send_json(HTTPStatus.OK, {"ok": True, "payment": order_payment_view(site_id, order_id, ctx)})
             return
         if post_path == "/wave/pay":
             # Formulaire de la page ticket (/verify-commande) : jeton HMAC du ticket requis.
@@ -7659,22 +7808,19 @@ class AppHandler(BaseHTTPRequestHandler):
         unverifiable = "Impossible de vérifier le paiement Wave précédent. Réessayez ou payez au serveur."
         if not self.wave_sync_sessions(site_id, order_id):
             return None, unverifiable
-        already = int(wave_store.order_summary(site_id, order_id).get("paidAmount") or 0)
-        remaining = int(round(float(ctx.get("total") or 0))) - already
+        view = order_payment_view(site_id, order_id, ctx)
+        if view["remaining"] <= 0:
+            return None, "Cette commande est déjà payée."
+        remaining = view["waveDue"]
         if remaining <= 0:
-            return None, "Cette commande est déjà payée via Wave."
+            return None, "Vous avez choisi de payer en espèces. Choisissez Wave pour changer."
         amount = wave_pay.amount_to_wave(remaining)
         reuse = wave_store.reusable_session(site_id, order_id, amount)
         if reuse:
             return reuse["launchUrl"], None
         # Montant changé : ferme les anciennes demandes, sinon le client pourrait payer les deux.
-        for session_id in wave_store.open_sessions_for_order(site_id, order_id):
-            try:
-                wave_pay.expire_checkout_session(site_id, session_id)
-            except wave_pay.WaveError as exc:
-                audit_log("wave_expire_failed", {"siteId": site_id, "orderId": order_id, "sessionId": session_id, "code": exc.code, "status": exc.status})
-                return None, unverifiable
-            wave_store.mark_expired(session_id)
+        if not self.wave_close_sessions(site_id, order_id):
+            return None, unverifiable
         reference = f"{site_id}:{order_id}:{secrets.token_hex(4)}"
         try:
             session = wave_pay.create_checkout_session(site_id, amount, reference, success_url, error_url)
@@ -7684,6 +7830,39 @@ class AppHandler(BaseHTTPRequestHandler):
             return None, "Le paiement Wave n'a pas pu démarrer. Réessayez ou payez au serveur."
         audit_log("wave_checkout_created", {"ip": self.client_ip(), "siteId": site_id, "orderId": order_id, "amount": amount, "sessionId": rec["id"]})
         return rec["launchUrl"], None
+
+    def wave_close_sessions(self, site_id: str, order_id: int) -> bool:
+        """Ferme chez Wave les demandes encore ouvertes. False si l'une n'a pas pu l'être."""
+        for session_id in wave_store.open_sessions_for_order(site_id, order_id):
+            try:
+                wave_pay.expire_checkout_session(site_id, session_id)
+            except wave_pay.WaveError as exc:
+                audit_log("wave_expire_failed", {"siteId": site_id, "orderId": order_id, "sessionId": session_id, "code": exc.code, "status": exc.status})
+                return False
+            wave_store.mark_expired(session_id)
+        return True
+
+    def payment_choose(
+        self, site_id: str, order_id: int, ctx: dict[str, Any], method: str, cash_amount: int
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Enregistre le choix du client. Les espèces restent à confirmer par le personnel."""
+        if ctx.get("paid") or float(ctx.get("total") or 0) <= 0:
+            return None, "Cette commande est déjà réglée ou introuvable."
+        if method != "cash" and not wave_pay.public_info(site_id).get("mode"):
+            return None, "Paiement Wave indisponible."
+        with wave_checkout_lock:
+            # Des espèces remplacent tout ou partie de Wave : une ancienne demande Wave ne doit plus être payable.
+            if not self.wave_sync_sessions(site_id, order_id) or (
+                method != "wave" and not self.wave_close_sessions(site_id, order_id)
+            ):
+                return None, "Impossible de vérifier le paiement Wave précédent. Réessayez ou payez au serveur."
+            wave_paid = int(wave_store.order_summary(site_id, order_id).get("paidAmount") or 0)
+            try:
+                view = cash_store.choose(site_id, order_id, str(ctx.get("orderKey") or ""), ctx["total"], wave_paid, method, cash_amount)
+            except ValueError as exc:
+                return None, str(exc)
+        audit_log("payment_choice", {"ip": self.client_ip(), "siteId": site_id, "orderId": order_id, "method": method, "cash": view["cashPending"]})
+        return view, None
 
     def wave_reconcile(self, site_id: str, order_id: int) -> None:
         """Relit chez Wave les sessions ouvertes d'une commande (filet si le webhook n'est pas arrivé)."""
